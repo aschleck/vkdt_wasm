@@ -11,45 +11,8 @@ index b82fdca..9ab2b58 100644
  
  // some module specific helpers and constants
  
-diff --git a/src/pipe/modules/i-raw/main.cc b/src/pipe/modules/i-raw/main.cc
-index 413083b..bf0297c 100644
---- a/src/pipe/modules/i-raw/main.cc
-+++ b/src/pipe/modules/i-raw/main.cc
-@@ -308,7 +308,7 @@ void modify_roi_out(
-   {
-     mod->img_param.black[k]        = bl(k);
-     mod->img_param.white[k]        = mod_data->d->mRaw->whitePoint.value_or((1u << 16)-1);
--    mod->img_param.whitebalance[k] = mod_data->d->mRaw->metadata.wbCoeffs[k];
-+    mod->img_param.whitebalance[k] = mod_data->d->mRaw->metadata.wbCoeffs ? (*mod_data->d->mRaw->metadata.wbCoeffs)[k] : 0.0f;
-   }
-   // normalise wb
-   mod->img_param.whitebalance[0] /= mod->img_param.whitebalance[1];
-diff --git a/src/pipe/modules/i-raw/main.cc b/src/pipe/modules/i-raw/main.cc
-index bf0297c..221746c 100644
---- a/src/pipe/modules/i-raw/main.cc
-+++ b/src/pipe/modules/i-raw/main.cc
-@@ -347,6 +347,11 @@ void modify_roi_out(
-       mod->img_param.cam_to_rec2020[k] = cam_to_rec2020[k];
-   }
- 
-+  // exiv2 reads the exposure time, and without it the exposure param may carry it instead
-+  const int pid_exposure = dt_module_get_param(mod->so, dt_token("exposure"));
-+  if(pid_exposure >= 0 && dt_module_param_float(mod, pid_exposure)[0] > 0.0f)
-+    mod->img_param.exposure = dt_module_param_float(mod, pid_exposure)[0];
-+
-   // uncrop bayer sensor filter
-   mod->img_param.filters = mod_data->d->mRaw->cfa.getDcrawFilter();
-   if(mod_data->d->mRaw->getCpp() == 3)
-diff --git a/src/pipe/modules/i-raw/params b/src/pipe/modules/i-raw/params
-index 6625a58..ca213d6 100644
---- a/src/pipe/modules/i-raw/params
-+++ b/src/pipe/modules/i-raw/params
-@@ -2,3 +2,4 @@ filename:string:256:test.cr2
- noise a:float:1:0.0
- noise b:float:1:0.0
- startid:int:1:0
-+exposure:float:1:0
 diff --git a/src/pipe/modules/colour/main-impl.glsl b/src/pipe/modules/colour/main-impl.glsl
+index 10568f5..7b7371e 100644
 --- a/src/pipe/modules/colour/main-impl.glsl
 +++ b/src/pipe/modules/colour/main-impl.glsl
 @@ -1,7 +1,6 @@
@@ -60,7 +23,7 @@ diff --git a/src/pipe/modules/colour/main-impl.glsl b/src/pipe/modules/colour/ma
  
  layout(local_size_x = DT_LOCAL_SIZE_X, local_size_y = DT_LOCAL_SIZE_Y, local_size_z = 1) in;
  
-@@ -139,24 +138,6 @@
+@@ -139,24 +138,6 @@ vec3 decode_colour(vec3 rgb)
    }
    else if(params.trc == 6) // gamma 2.2
      rgb = pow(max(rgb, vec3(0.0)), vec3(2.2)); // happens to be adobe rgb
@@ -85,3 +48,152 @@ diff --git a/src/pipe/modules/colour/main-impl.glsl b/src/pipe/modules/colour/ma
  
  
    if(params.primaries == 0)
+diff --git a/src/pipe/modules/curves/main.c b/src/pipe/modules/curves/main.c
+--- a/src/pipe/modules/curves/main.c
++++ b/src/pipe/modules/curves/main.c
+@@ -111,6 +111,8 @@
+       return s_graph_run_record_cmd_buf; // minimal parameter upload to uniforms
+     }
+     *p = 0; // reset active channel to zero
++    // only ych mode has the guided filters, see create_nodes
++    if((newv == 2) != (oldv == 2)) return s_graph_run_all;
+   }
+   return s_graph_run_record_cmd_buf; // minimal parameter upload to uniforms
+ }
+@@ -480,19 +482,23 @@
+ 
+   // this points to our params {radius, edges} and will also update during param update :)
+   const float *radius = dt_module_param_float(module, dt_module_get_param(module->so, dt_token("radius")));
++  // main.comp only reads the filtered a and b in ych mode, and the filters hold many full size
++  // images, so the other modes pass the unfiltered ones along to keep the inputs connected.
++  const int ych = dt_module_param_int(module, dt_module_get_param(module->so, dt_token("mode")))[0] == 2;
++  dat->id_guided_a = dat->id_guided_b = -1;
+   // int id_blur = dt_api_blur_5x5(graph, module, id_prep, 1, 0, 0);
+   // int id_blur = dt_api_blur(graph, module, id_prep, 1, 0, 0, 14);
+   // connector 2 will be the output here:
+-  int id_blra = dt_api_guided_filter_full(graph, module,
++  int id_blra = ych ? dt_api_guided_filter_full(graph, module,
+       id_prep, 3, // input, determines buffer sizes
+       id_prep, 1, // guide
+       0, 0, &dat->id_guided_a,
+-      radius, 1);
+-  int id_blrb = dt_api_guided_filter_full(graph, module,
++      radius, 1) : -1;
++  int id_blrb = ych ? dt_api_guided_filter_full(graph, module,
+       id_prep, 3, // input, determines buffer sizes
+       id_prep, 2, // guide
+       0, 0, &dat->id_guided_b,
+-      radius, 1);
++      radius, 1) : -1;
+ 
+   const int id_dspy = dt_node_add(graph, module, "curves", "dspy",
+       module->connector[2].roi.wd, module->connector[2].roi.ht, 1, 0, 0, 2,
+@@ -506,8 +512,16 @@
+   dt_connector_copy(graph, module, 2, id_dspy, 1);
+   dt_node_connect(graph, id_hist, 1, id_dspy, 0);
+   // dt_node_connect(graph, id_blur, 1, id_curv, 1);
+-  dt_node_connect_named(graph, id_blra, "output", id_curv, "a");
+-  dt_node_connect_named(graph, id_blrb, "output", id_curv, "b");
++  if(ych)
++  {
++    dt_node_connect_named(graph, id_blra, "output", id_curv, "a");
++    dt_node_connect_named(graph, id_blrb, "output", id_curv, "b");
++  }
++  else
++  {
++    dt_node_connect(graph, id_prep, 1, id_curv, 1);
++    dt_node_connect(graph, id_prep, 2, id_curv, 2);
++  }
+   // dt_node_connect(graph, id_prep, 1, id_curv, 1);
+   // dt_node_connect(graph, id_prep, 2, id_curv, 2);
+   graph->node[id_hist].connector[1].flags |= s_conn_clear; // clear histogram buffer
+diff --git a/src/pipe/modules/i-raw/main.cc b/src/pipe/modules/i-raw/main.cc
+index 413083b..9f909dd 100644
+--- a/src/pipe/modules/i-raw/main.cc
++++ b/src/pipe/modules/i-raw/main.cc
+@@ -5,6 +5,10 @@ extern "C" {
+ #include "dng_opcode_decode.c"
+ }
+ #include "RawSpeed-API.h"
++// vkdt_wasm: graphs of the same file share its decoded raw, see cc/raw.cc
++std::shared_ptr<rawspeed::RawDecoder> wasm_raw_get(const char *filename);
++void wasm_raw_put(const char *filename, std::shared_ptr<rawspeed::RawDecoder> decoder);
++int wasm_raw_noise(const char *filename, float *a, float *b);
+ #include "core/mat3.h"
+ #include <omp.h>
+ #include <unistd.h>
+@@ -36,7 +40,7 @@ int rawspeed_get_number_of_processor_cores()
+ 
+ typedef struct rawinput_buf_t
+ {
+-  std::unique_ptr<rawspeed::RawDecoder> d;
++  std::shared_ptr<rawspeed::RawDecoder> d;
+   char filename[PATH_MAX] = {0};
+   int ox, oy;
+   dt_dng_opcode_list_t *dng_opcode_lists[3];
+@@ -117,6 +121,13 @@ load_raw(
+     assert(0); // this should be inited in init()
+   }
+ 
++  mod_data->d = wasm_raw_get(filename);
++  if(mod_data->d)
++  {
++    snprintf(mod_data->filename, sizeof(mod_data->filename), "%s", filename);
++    return 0;
++  }
++
+   rawspeed::FileReader f(filename);
+ 
+   try
+@@ -164,6 +175,6 @@ load_raw(
+   }
+   clock_t end = clock();
+   snprintf(mod_data->filename, sizeof(mod_data->filename), "%s", filename);
++  wasm_raw_put(filename, mod_data->d);
+   // dt_log(s_log_perf, "[rawspeed] load %s in %3.0fms", filename, 1000.0*(end-beg)/CLOCKS_PER_SEC);
+-  fprintf(stderr, "[rawspeed] load %s in %3.0fms\n", filename, 1000.0*(end-beg)/CLOCKS_PER_SEC);
+   return 0;
+@@ -286,6 +297,13 @@ void modify_roi_out(
+       }
+       fclose(f);
+     }
++    // vkdt_wasm: we ship no nprof files, so the raw itself has to do
++    float a = 0.0f, b = 0.0f;
++    if(noise_a[0] == 0.0f && noise_b[0] == 0.0f && !wasm_raw_noise(filename, &a, &b))
++    {
++      noise_a[0] = mod->img_param.noise_a = a;
++      noise_b[0] = mod->img_param.noise_b = b;
++    }
+   }
+   else
+   {
+@@ -308,7 +326,7 @@ void modify_roi_out(
+   {
+     mod->img_param.black[k]        = bl(k);
+     mod->img_param.white[k]        = mod_data->d->mRaw->whitePoint.value_or((1u << 16)-1);
+-    mod->img_param.whitebalance[k] = mod_data->d->mRaw->metadata.wbCoeffs[k];
++    mod->img_param.whitebalance[k] = mod_data->d->mRaw->metadata.wbCoeffs ? (*mod_data->d->mRaw->metadata.wbCoeffs)[k] : 0.0f;
+   }
+   // normalise wb
+   mod->img_param.whitebalance[0] /= mod->img_param.whitebalance[1];
+@@ -347,6 +365,11 @@ void modify_roi_out(
+       mod->img_param.cam_to_rec2020[k] = cam_to_rec2020[k];
+   }
+ 
++  // exiv2 reads the exposure time, and without it the exposure param may carry it instead
++  const int pid_exposure = dt_module_get_param(mod->so, dt_token("exposure"));
++  if(pid_exposure >= 0 && dt_module_param_float(mod, pid_exposure)[0] > 0.0f)
++    mod->img_param.exposure = dt_module_param_float(mod, pid_exposure)[0];
++
+   // uncrop bayer sensor filter
+   mod->img_param.filters = mod_data->d->mRaw->cfa.getDcrawFilter();
+   if(mod_data->d->mRaw->getCpp() == 3)
+diff --git a/src/pipe/modules/i-raw/params b/src/pipe/modules/i-raw/params
+index 6625a58..ca213d6 100644
+--- a/src/pipe/modules/i-raw/params
++++ b/src/pipe/modules/i-raw/params
+@@ -2,3 +2,4 @@ filename:string:256:test.cr2
+ noise a:float:1:0.0
+ noise b:float:1:0.0
+ startid:int:1:0
++exposure:float:1:0

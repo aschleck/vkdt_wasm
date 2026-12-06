@@ -55,6 +55,8 @@ struct wvk_buffer_t {
   int gpu;
   wvk_memory_t *memory;
   VkDeviceSize offset;
+  // see wvk_image_t
+  uint64_t bound;
   // the shadow may differ from the GPU buffer, see _use
   int dirty;
   // what the GPU buffer holds, for host visible buffers of at least WVK_SNAPSHOT_MIN bytes
@@ -91,12 +93,36 @@ typedef struct wvk_image_t {
   // the texture, or when the image is an element of a descriptor array, a layer of one
   int gpu;
   // the array texture this image is a layer of, see _group_images
-  int array;
+  struct wvk_group_t *group;
   uint32_t layer;
-  uint32_t layers;
+  // Where vkdt put the image in its memory and when it was bound, counting binds, which together
+  // tell a graph's images apart when it's rebuilt. See _pool_take.
+  VkDeviceSize offset;
+  uint64_t bound;
   // see _memo
   uint64_t serial, version;
 } wvk_image_t;
+
+// The images of a descriptor array, which share one array texture.
+typedef struct wvk_group_t {
+  // the array texture
+  int gpu;
+  uint32_t wd, ht, layers;
+  wvk_gpu_format_t format;
+  // how many of its images are alive
+  uint32_t refs;
+  // its first image's, which tell pooled array textures apart as they do textures, see
+  // _pool_take
+  VkDeviceSize offset;
+  uint64_t bound;
+  // Each layer's wvk_js_layer, and the serial and version its image had when it was destroyed,
+  // for the images of a rebuilt graph to take over.
+  int *layer_gpu;
+  uint64_t *layer_serial, *layer_version;
+  // When a dispatch last wrote through a binding of the whole array, which may have been to any
+  // layer, and when anything last wrote to any layer. See _memo.
+  uint64_t array_version, any_version;
+} wvk_group_t;
 
 typedef struct wvk_image_view_t {
   wvk_image_t *image;
@@ -137,6 +163,7 @@ typedef struct wvk_shader_t {
 
 typedef struct wvk_pipeline_t {
   wvk_shader_t *shader;
+  uint32_t push_size;
 } wvk_pipeline_t;
 
 // Push constants are bound as a storage buffer at group 3, binding 0, see glsl_fix.pl. Each
@@ -177,7 +204,6 @@ struct VkCommandBuffer_T {
   uint32_t cap_cmds;
   wvk_pipeline_t *pipeline;
   wvk_dset_t *dsets[4];
-  uint32_t push_size;
   uint8_t push[WVK_PUSH_SLOT];
 };
 
@@ -215,14 +241,10 @@ static uint32_t num_push, cap_push;
 //
 // Versions come from one clock, so they're unique across images and buffers.
 static uint64_t wvk_clock;
-// moves on with every write to a layer of an array texture, which readers of the whole array
-// can't otherwise see
-static uint64_t wvk_array_epoch;
-
 typedef struct wvk_memo_t {
   uint64_t identity, key;
   uint32_t num_written;
-  uint64_t written[16];
+  uint64_t written[20];
 } wvk_memo_t;
 static wvk_memo_t *memos;
 static uint32_t num_memos, cap_memos;
@@ -245,7 +267,19 @@ static uint64_t _fnv(uint64_t h, const void *data, size_t n) {
 
 static void _wrote_image(wvk_image_t *img) {
   img->version = ++wvk_clock;
-  if(img->array) wvk_array_epoch = wvk_clock;
+  if(img->group) img->group->any_version = wvk_clock;
+}
+
+// A write through a binding of the whole array, which may have changed any layer.
+static void _wrote_group(wvk_group_t *g) {
+  g->array_version = g->any_version = ++wvk_clock;
+}
+
+// The version of what an image holds, which for a layer of an array texture is the later of its
+// own last write and the last write through a binding of the whole array.
+static uint64_t _image_version(const wvk_image_t *img) {
+  return img->group && img->group->array_version > img->version ? img->group->array_version
+                                                                : img->version;
 }
 
 static void _wrote_buffer(wvk_buffer_t *b) {
@@ -263,12 +297,20 @@ typedef struct wvk_pooled_t {
   uint32_t wd, ht, mips;
   wvk_gpu_format_t format;
   VkDeviceSize size;
+  // of an image or buffer, see wvk_image_t
+  VkDeviceSize offset;
+  uint64_t bound;
   int gpu;
   uint8_t *snapshot;
   uint64_t serial, version;
 } wvk_pooled_t;
 static wvk_pooled_t *pool;
 static uint32_t num_pool, cap_pool;
+// counts vkBindImageMemory and vkBindBufferMemory calls, see _pool_take
+static uint64_t wvk_binds;
+// array textures whose images are all gone, likewise kept until the next submit
+static wvk_group_t **group_pool;
+static uint32_t num_group_pool, cap_group_pool;
 
 static void _pool_put(wvk_pooled_t p) {
   if(num_pool == cap_pool) {
@@ -278,9 +320,13 @@ static void _pool_put(wvk_pooled_t p) {
   pool[num_pool++] = p;
 }
 
-// The first pooled entry like want, in the order they were freed, because vkdt allocates nodes in
-// the order it freed them and so each image gets its own texture back.
+// A pooled entry like want. vkdt builds a graph the same way every time, so a rebuilt graph binds
+// its images and buffers in the same order and at the same places in vkdt's memory. Several with
+// separate lifetimes share a place, and another graph's may be pooled too, so the texture that
+// holds what an image held is the earliest bound of those that were at its offset. Without one,
+// any texture alike will do.
 static int _pool_take(const wvk_pooled_t *want, wvk_pooled_t *out) {
+  int found = -1;
   for(uint32_t i = 0; i < num_pool; i++) {
     const wvk_pooled_t *p = pool + i;
     if(p->buffer != want->buffer) continue;
@@ -288,12 +334,25 @@ static int _pool_take(const wvk_pooled_t *want, wvk_pooled_t *out) {
                     : p->wd != want->wd || p->ht != want->ht || p->format != want->format
                           || p->mips != want->mips)
       continue;
-    *out = *p;
-    memmove(pool + i, pool + i + 1, (num_pool - i - 1) * sizeof(*pool));
-    num_pool--;
-    return 1;
+    const int here = p->offset == want->offset;
+    const int best_here = found >= 0 && pool[found].offset == want->offset;
+    if(found < 0 || here > best_here || (here == best_here && p->bound < pool[found].bound))
+      found = i;
   }
-  return 0;
+  if(found < 0) return 0;
+  *out = pool[found];
+  memmove(pool + found, pool + found + 1, (num_pool - found - 1) * sizeof(*pool));
+  num_pool--;
+  return 1;
+}
+
+static void _group_destroy(wvk_group_t *g) {
+  for(uint32_t k = 0; k < g->layers; k++) wvk_js_destroy(g->layer_gpu[k]);
+  wvk_js_destroy(g->gpu);
+  free(g->layer_gpu);
+  free(g->layer_serial);
+  free(g->layer_version);
+  free(g);
 }
 
 // Destroys what the allocations since the last submit didn't take back.
@@ -303,6 +362,8 @@ static void _pool_trim(void) {
     free(pool[i].snapshot);
   }
   num_pool = 0;
+  for(uint32_t i = 0; i < num_group_pool; i++) _group_destroy(group_pool[i]);
+  num_group_pool = 0;
 }
 
 static wvk_memo_t *_memo(uint64_t identity) {
@@ -516,7 +577,8 @@ static void _unbind_buffer(wvk_buffer_t *b) {
   }
   b->memory = NULL;
   if(b->gpu) {
-    _pool_put((wvk_pooled_t){.buffer = 1, .size = b->size, .gpu = b->gpu, .snapshot = b->snapshot,
+    _pool_put((wvk_pooled_t){.buffer = 1, .size = b->size, .offset = b->offset,
+                             .bound = b->bound, .gpu = b->gpu, .snapshot = b->snapshot,
                              .serial = b->serial, .version = b->version});
   }
   b->gpu = 0;
@@ -544,8 +606,9 @@ VkResult vkBindBufferMemory(VkDevice d, VkBuffer buffer, VkDeviceMemory memory,
   _unbind_buffer(b);
   b->memory = m;
   b->offset = offset;
+  b->bound = ++wvk_binds;
   wvk_pooled_t p;
-  if(_pool_take(&(wvk_pooled_t){.buffer = 1, .size = b->size}, &p)) {
+  if(_pool_take(&(wvk_pooled_t){.buffer = 1, .size = b->size, .offset = offset}, &p)) {
     b->gpu = p.gpu;
     b->snapshot = p.snapshot;
     b->serial = p.serial;
@@ -588,15 +651,43 @@ VkResult vkCreateImage(VkDevice d, const VkImageCreateInfo *info, const VkAlloca
 void vkDestroyImage(VkDevice d, VkImage image, const VkAllocationCallbacks *a) {
   wvk_image_t *img = WVK_PTR(wvk_image_t, image);
   if(!img) return;
-  // a layer of an array texture isn't a texture of its own
-  if(img->gpu && !img->array) {
+  wvk_group_t *g = img->group;
+  if(g) {
+    g->layer_serial[img->layer] = img->serial;
+    g->layer_version[img->layer] = img->version;
+    // Holds the image's place in the pool, so that when the graph is rebuilt, the image bound
+    // where this one was doesn't take the texture of another that shared its offset.
     _pool_put((wvk_pooled_t){.wd = img->wd, .ht = img->ht, .mips = img->mips,
-                             .format = img->gpu_format, .gpu = img->gpu, .serial = img->serial,
+                             .format = img->gpu_format, .offset = img->offset,
+                             .bound = img->bound});
+    if(--g->refs == 0) {
+      if(num_group_pool == cap_group_pool) {
+        cap_group_pool = cap_group_pool ? 2 * cap_group_pool : 16;
+        group_pool = realloc(group_pool, cap_group_pool * sizeof(*group_pool));
+      }
+      group_pool[num_group_pool++] = g;
+    }
+  } else {
+    // an image that never got a texture holds its place too
+    _pool_put((wvk_pooled_t){.wd = img->wd, .ht = img->ht, .mips = img->mips,
+                             .format = img->gpu_format, .offset = img->offset,
+                             .bound = img->bound, .gpu = img->gpu, .serial = img->serial,
                              .version = img->version});
-  } else if(img->gpu) {
-    wvk_js_destroy(img->gpu);
   }
   free(img);
+}
+
+// The image's texture, which is created on first use, because the images of a descriptor array
+// become layers of an array texture and never need one of their own. See _group_images.
+static int _texture(wvk_image_t *img) {
+  if(!img->gpu)
+    img->gpu = wvk_js_create_texture(img->wd, img->ht, img->gpu_format, img->mips);
+  return img->gpu;
+}
+
+int wvk_image_texture(VkImage image) {
+  wvk_image_t *img = WVK_PTR(wvk_image_t, image);
+  return img ? _texture(img) : 0;
 }
 
 void vkGetImageMemoryRequirements(VkDevice d, VkImage image, VkMemoryRequirements *r) {
@@ -614,17 +705,19 @@ void vkGetImageMemoryRequirements2(VkDevice d, const VkImageMemoryRequirementsIn
 
 VkResult vkBindImageMemory(VkDevice d, VkImage image, VkDeviceMemory memory, VkDeviceSize offset) {
   wvk_image_t *img = WVK_PTR(wvk_image_t, image);
-  if(img->gpu) wvk_js_destroy(img->gpu);
-  img->array = 0;
+  if(img->gpu && !img->group) wvk_js_destroy(img->gpu);
+  img->offset = offset;
+  img->bound = ++wvk_binds;
   wvk_pooled_t p;
-  const wvk_pooled_t want =
-      {.wd = img->wd, .ht = img->ht, .mips = img->mips, .format = img->gpu_format};
-  if(_pool_take(&want, &p)) {
+  const wvk_pooled_t want = {.wd = img->wd, .ht = img->ht, .mips = img->mips,
+                             .format = img->gpu_format, .offset = offset};
+  if(_pool_take(&want, &p) && p.gpu) {
     img->gpu = p.gpu;
     img->serial = p.serial;
     img->version = p.version;
   } else {
-    img->gpu = wvk_js_create_texture(img->wd, img->ht, img->gpu_format, img->mips);
+    // created on first use, see _texture
+    img->gpu = 0;
     img->serial = img->version = ++wvk_clock;
   }
   return VK_SUCCESS;
@@ -635,22 +728,65 @@ VkResult vkBindImageMemory(VkDevice d, VkImage image, VkDeviceMemory memory, VkD
 // to have the same size and format, which holds for the vkdt modules we build.
 static void _group_images(const VkDescriptorImageInfo *infos, uint32_t count) {
   wvk_image_t *first = WVK_PTR(wvk_image_view_t, infos[0].imageView)->image;
-  int grouped = first->array != 0;
+  int grouped = first->group != NULL;
   for(uint32_t k = 0; k < count && grouped; k++) {
     wvk_image_t *img = WVK_PTR(wvk_image_view_t, infos[k].imageView)->image;
-    grouped = img->array == first->array && img->layer == k && img->layers == count;
+    grouped = img->group == first->group && img->layer == k && first->group->layers == count;
   }
   if(grouped) return;
-  const int array = wvk_js_create_array_texture(first->wd, first->ht, first->gpu_format, count);
+  // The array texture a rebuilt graph's images were layers of still holds what they held.
+  wvk_group_t *g = NULL;
+  int found = -1;
+  for(uint32_t i = 0; i < num_group_pool; i++) {
+    const wvk_group_t *p = group_pool[i];
+    if(p->wd != first->wd || p->ht != first->ht || p->format != first->gpu_format
+       || p->layers != count)
+      continue;
+    const int here = p->offset == first->offset;
+    const int best_here = found >= 0 && group_pool[found]->offset == first->offset;
+    if(found < 0 || here > best_here || (here == best_here && p->bound < group_pool[found]->bound))
+      found = i;
+  }
+  if(found >= 0) {
+    g = group_pool[found];
+    memmove(group_pool + found, group_pool + found + 1,
+            (num_group_pool - found - 1) * sizeof(*group_pool));
+    num_group_pool--;
+  } else {
+    g = WVK_NEW(wvk_group_t);
+    g->wd = first->wd;
+    g->ht = first->ht;
+    g->format = first->gpu_format;
+    g->layers = count;
+    g->gpu = wvk_js_create_array_texture(g->wd, g->ht, g->format, count);
+    g->layer_gpu = calloc(count, sizeof(int));
+    g->layer_serial = calloc(count, sizeof(uint64_t));
+    g->layer_version = calloc(count, sizeof(uint64_t));
+    for(uint32_t k = 0; k < count; k++) {
+      g->layer_gpu[k] = wvk_js_layer(g->gpu, k);
+      g->layer_serial[k] = g->layer_version[k] = ++wvk_clock;
+    }
+    g->array_version = g->any_version = wvk_clock;
+  }
+  g->refs = count;
+  g->offset = first->offset;
+  g->bound = first->bound;
   for(uint32_t k = 0; k < count; k++) {
     wvk_image_t *img = WVK_PTR(wvk_image_view_t, infos[k].imageView)->image;
     if(img->wd != first->wd || img->ht != first->ht || img->gpu_format != first->gpu_format)
       fprintf(stderr, "[wvk] descriptor array elements differ in size or format\n");
-    if(img->gpu) wvk_js_destroy(img->gpu);
-    img->gpu = wvk_js_layer(array, k);
-    img->array = array;
+    // the texture the image got when it was bound, which another image of the graph may want
+    if(img->gpu) {
+      _pool_put((wvk_pooled_t){.wd = img->wd, .ht = img->ht, .mips = img->mips,
+                               .format = img->gpu_format, .offset = img->offset,
+                               .bound = img->bound, .gpu = img->gpu, .serial = img->serial,
+                               .version = img->version});
+    }
+    img->gpu = g->layer_gpu[k];
+    img->serial = g->layer_serial[k];
+    img->version = g->layer_version[k];
+    img->group = g;
     img->layer = k;
-    img->layers = count;
   }
 }
 
@@ -783,12 +919,18 @@ void vkUpdateDescriptorSets(VkDevice d, uint32_t count, const VkWriteDescriptorS
 
 VkResult vkCreatePipelineLayout(VkDevice d, const VkPipelineLayoutCreateInfo *info,
                                 const VkAllocationCallbacks *a, VkPipelineLayout *out) {
-  *out = WVK_HANDLE(VkPipelineLayout, WVK_NEW(int));
+  uint32_t *push_size = WVK_NEW(uint32_t);
+  for(uint32_t i = 0; i < info->pushConstantRangeCount; i++) {
+    const uint32_t end = info->pPushConstantRanges[i].offset + info->pPushConstantRanges[i].size;
+    if(end > *push_size) *push_size = end;
+  }
+  if(*push_size > WVK_PUSH_SLOT) *push_size = WVK_PUSH_SLOT;
+  *out = WVK_HANDLE(VkPipelineLayout, push_size);
   return VK_SUCCESS;
 }
 
 void vkDestroyPipelineLayout(VkDevice d, VkPipelineLayout l, const VkAllocationCallbacks *a) {
-  free(WVK_PTR(int, l));
+  free(WVK_PTR(uint32_t, l));
 }
 
 // vkdt reads <kernel>.comp.spv, which our build fills with WGSL instead of SPIR-V.
@@ -809,6 +951,7 @@ VkResult vkCreateComputePipelines(VkDevice d, VkPipelineCache cache, uint32_t co
   for(uint32_t i = 0; i < count; i++) {
     wvk_pipeline_t *p = WVK_NEW(wvk_pipeline_t);
     p->shader = WVK_PTR(wvk_shader_t, infos[i].stage.module);
+    p->push_size = *WVK_PTR(uint32_t, infos[i].layout);
     out[i] = WVK_HANDLE(VkPipeline, p);
   }
   return VK_SUCCESS;
@@ -888,7 +1031,6 @@ void vkCmdPushConstants(VkCommandBuffer c, VkPipelineLayout l, VkShaderStageFlag
                         uint32_t offset, uint32_t size, const void *values) {
   if(offset + size > WVK_PUSH_SLOT) return;
   memcpy(c->push + offset, values, size);
-  if(offset + size > c->push_size) c->push_size = offset + size;
 }
 
 void vkCmdDispatch(VkCommandBuffer c, uint32_t x, uint32_t y, uint32_t z) {
@@ -898,8 +1040,10 @@ void vkCmdDispatch(VkCommandBuffer c, uint32_t x, uint32_t y, uint32_t z) {
   cmd->groups[0] = x;
   cmd->groups[1] = y;
   cmd->groups[2] = z;
-  cmd->push_size = c->push_size;
-  memcpy(cmd->push, c->push, c->push_size);
+  // Only the bytes this pipeline reads, so that what an earlier node pushed past them doesn't
+  // change the dispatch's key.
+  cmd->push_size = c->pipeline ? c->pipeline->push_size : 0;
+  memcpy(cmd->push, c->push, cmd->push_size);
 }
 
 // WebGPU orders everything within a submission for us.
@@ -1043,8 +1187,8 @@ static void _readback(wvk_buffer_t *b, VkDeviceSize offset, VkDeviceSize size) {
 
 // The whole array texture for descriptor arrays, otherwise the image's own texture or layer.
 static int _binding_texture(const wvk_descriptor_t *dsc) {
-  const wvk_image_t *img = dsc->view->image;
-  return dsc->count > 1 && img->array ? img->array : img->gpu;
+  wvk_image_t *img = dsc->view->image;
+  return dsc->count > 1 && img->group ? img->group->gpu : _texture(img);
 }
 
 static void _flatten(const wvk_cmd_t *cmd) {
@@ -1058,7 +1202,8 @@ static void _flatten(const wvk_cmd_t *cmd) {
       WVK_MIX(key, cmd->groups[0]); WVK_MIX(key, cmd->groups[1]); WVK_MIX(key, cmd->groups[2]);
       wvk_image_t *wimg[16];
       wvk_buffer_t *wbuf[16];
-      uint32_t nimg = 0, nbuf = 0;
+      wvk_group_t *wgrp[4];
+      uint32_t nimg = 0, nbuf = 0, ngrp = 0;
       int memoizable = 1;
       for(uint32_t set = 0; set < 4; set++) {
         wvk_dset_t *s = cmd->dsets[set];
@@ -1088,22 +1233,28 @@ static void _flatten(const wvk_cmd_t *cmd) {
             if(!dsc->view) continue;
             wvk_image_t *img = dsc->view->image;
             WVK_MIX(identity, img->serial); WVK_MIX(identity, dsc->count);
-            if(writes) {
-              // which layers an array binding writes isn't ours to know
-              if(dsc->count > 1 || nimg == 16) memoizable = 0;
-              else wimg[nimg++] = img;
+            const int whole = dsc->count > 1 && img->group;
+            if(writes && whole) {
+              if(ngrp < 4) wgrp[ngrp++] = img->group;
+              else memoizable = 0;
+            } else if(writes) {
+              if(nimg < 16) wimg[nimg++] = img;
+              else memoizable = 0;
             } else {
-              WVK_MIX(key, dsc->count > 1 ? wvk_array_epoch : img->version);
+              WVK_MIX(key, whole ? img->group->any_version : _image_version(img));
             }
           }
         }
       }
       if(cmd->push_size) key = _fnv(key, cmd->push, cmd->push_size);
       wvk_memo_t *memo = _memo(identity);
-      if(memoizable && memo->key == key && memo->num_written == nimg + nbuf) {
+      const uint32_t num_written = nimg + nbuf + ngrp;
+      if(memoizable && memo->key == key && memo->num_written == num_written) {
         int same = 1;
-        for(uint32_t i = 0; i < nimg; i++) same &= memo->written[i] == wimg[i]->version;
+        for(uint32_t i = 0; i < nimg; i++) same &= memo->written[i] == _image_version(wimg[i]);
         for(uint32_t i = 0; i < nbuf; i++) same &= memo->written[nimg + i] == wbuf[i]->version;
+        for(uint32_t i = 0; i < ngrp; i++)
+          same &= memo->written[nimg + nbuf + i] == wgrp[i]->any_version;
         if(same) {
           wvk_skipped++;
           return;
@@ -1112,20 +1263,25 @@ static void _flatten(const wvk_cmd_t *cmd) {
       // Run it, and remember what it left
       for(uint32_t i = 0; i < nimg; i++) _wrote_image(wimg[i]);
       for(uint32_t i = 0; i < nbuf; i++) _wrote_buffer(wbuf[i]);
+      for(uint32_t i = 0; i < ngrp; i++) _wrote_group(wgrp[i]);
       memo = _memo(identity);
       memo->key = memoizable ? key : 0;
-      memo->num_written = nimg + nbuf;
+      memo->num_written = num_written;
       for(uint32_t i = 0; i < nimg; i++) memo->written[i] = wimg[i]->version;
       for(uint32_t i = 0; i < nbuf; i++) memo->written[nimg + i] = wbuf[i]->version;
+      for(uint32_t i = 0; i < ngrp; i++) memo->written[nimg + nbuf + i] = wgrp[i]->any_version;
       if(!memoizable) {
-        // an array binding wrote layers we can't name
-        wvk_array_epoch = ++wvk_clock;
+        // it wrote more than we kept track of
         for(uint32_t set = 0; set < 4; set++) {
           wvk_dset_t *s = cmd->dsets[set];
           if(!s) continue;
           for(uint32_t b = 0; b < s->max_binding; b++) {
             const wvk_descriptor_t *dsc = s->descriptors + b;
-            if(dsc->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && dsc->view) _wrote_image(dsc->view->image);
+            if(dsc->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && dsc->view) {
+              wvk_image_t *img = dsc->view->image;
+              if(dsc->count > 1 && img->group) _wrote_group(img->group);
+              else _wrote_image(img);
+            }
             if(dsc->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && dsc->buffer) _wrote_buffer(dsc->buffer);
           }
         }
@@ -1159,7 +1315,7 @@ static void _flatten(const wvk_cmd_t *cmd) {
               break;
             }
             case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
-              if(!dsc->view || !dsc->view->image->gpu) continue;
+              if(!dsc->view) continue;
               _op(set), _op(wb), _op(3), _op(_binding_texture(dsc)), _op(0), _op(0);
               n++;
               if(dsc->sampler) {
@@ -1168,7 +1324,7 @@ static void _flatten(const wvk_cmd_t *cmd) {
               }
               break;
             case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
-              if(!dsc->view || !dsc->view->image->gpu) continue;
+              if(!dsc->view) continue;
               _op(set), _op(wb), _op(4), _op(_binding_texture(dsc)), _op(0);
               _op(dsc->view->image->gpu_format);
               n++;
@@ -1216,7 +1372,7 @@ static void _flatten(const wvk_cmd_t *cmd) {
         WVK_MIX(identity, cmd->wd); WVK_MIX(identity, cmd->ht);
         WVK_MIX(key, cmd->buffer->version);
         wvk_memo_t *memo = _memo(identity);
-        if(memo->key == key && memo->num_written == 1 && memo->written[0] == cmd->image->version) {
+        if(memo->key == key && memo->num_written == 1 && memo->written[0] == _image_version(cmd->image)) {
           wvk_skipped++;
           break;
         }
@@ -1231,7 +1387,7 @@ static void _flatten(const wvk_cmd_t *cmd) {
       _op(cmd->buffer->gpu);
       _op((uint32_t)cmd->offset);
       _op(cmd->row_texels);
-      _op(cmd->image->gpu);
+      _op(_texture(cmd->image));
       _op(cmd->wd);
       _op(cmd->ht);
       _op(cmd->image->pack);
@@ -1243,7 +1399,7 @@ static void _flatten(const wvk_cmd_t *cmd) {
     case WVK_CMD_CLEAR_IMAGE: {
       _wrote_image(cmd->image);
       _op(5);
-      _op(cmd->image->gpu);
+      _op(_texture(cmd->image));
       _op(cmd->image->gpu_format);
       uint32_t bits[4];
       memcpy(bits, cmd->color, sizeof(bits));

@@ -41,7 +41,7 @@ export interface Region {
   height: number;
 }
 
-/** One edit in vkdt's own config syntax, param:<module>:<inst>:<name>:<values>. */
+/** One changed parameter of a module, see formatEditLine. */
 export interface Edit {
   module: string;
   inst: string;
@@ -50,79 +50,78 @@ export interface Edit {
 }
 
 /**
- * The engine keeps a graph of the open image that fits the screen and one at full resolution, so
- * that zooming past the first switches to the second rather than rebuilding either.
+ * The engine keeps a graph of the photo being edited that fits the screen and one at full
+ * resolution, so that zooming past the first switches to the second rather than rebuilding either.
  */
 export type Slot = 'fit'|'full';
 
-export type Request = {
-  id: number;
-  kind: 'open';
-  // which of the engine's graphs, see Slot
-  slot: Slot;
+/** A photo's raw, and the look to render it with. */
+export interface Source {
+  // names the raw, whose bytes may be left out while the engine still has them, which it does
+  // for the photo that's open for editing
   key: string;
-  bytes: ArrayBuffer|undefined;
-  // a vkdt graph config, whose sink must be o-wasm:main, see cc/modules/o-wasm
+  bytes?: ArrayBuffer;
+  // more raws the graph reads, such as a stack's other frames
+  extras?: Array<{key: string, bytes: ArrayBuffer}>;
+  // a vkdt graph config from i-raw:main to out:main, see cc/modules/out
   graph: string;
   // module:inst of modules in graph to bypass
   disabled: string[];
+  edits: Edit[];
+}
+
+export type Request = {id: number}&({
+  // opens a photo for editing, in place of whichever photo was
+  kind: 'open';
+  slot: Slot;
   maxWidth: number;
   maxHeight: number;
-  edits: Edit[];
   // what to draw a waveform of, if anything
   waveform?: Waveform;
-  // more raws the graph reads, such as a stack's other frames
-  extras?: Array<{key: string, bytes: ArrayBuffer}>;
-}|{
-  id: number;
+}&Source|{
   kind: 'set';
+  slot: Slot;
   edits: Edit[];
   // only this part of the output comes back, such as what shows at 1:1
   region?: Region;
   waveform?: Waveform;
 }|{
-  id: number;
-  // the waveform of the latest output, without running anything
+  // the waveform of a slot's latest output, without running anything
   kind: 'waveform';
+  slot: Slot;
   waveform: Waveform;
 }|{
-  id: number;
-  // part of the latest output, without running anything
+  // part of a slot's latest output, without running anything
   kind: 'region';
+  slot: Slot;
   region: Region;
 }|{
-  id: number;
   // runs a module's ui_callback, such as crop's auto crop, and reports the params it changed
   kind: 'callback';
+  slot: Slot;
   module: string;
   inst: string;
   param: string;
   arg: number;
 }|{
-  id: number;
-  // works out the plain white balance that matches the open graph's spot white balance
+  // works out the plain white balance that matches a slot's spot white balance
   kind: 'spotWhite';
+  slot: Slot;
 }|{
-  id: number;
-  // renders a look of the loaded image in a graph of its own, leaving the open one alone
+  // renders a photo in a graph of its own, leaving the one open for editing alone
   kind: 'render';
-  key: string;
-  graph: string;
-  disabled: string[];
-  edits: Edit[];
+  // 0 for full size
   maxWidth: number;
   maxHeight: number;
-}|{
-  id: number;
+  // also works out the plain white balance that matches the look's spot white balance
+  spotWhite?: boolean;
+}&Source|{
+  // renders a photo at full size as a JPEG, likewise in a graph of its own
   kind: 'export';
-  key: string;
-  graph: string;
-  disabled: string[];
-  edits: Edit[];
   quality: number;
   // EXIF orientation to bake into the JPEG, since vkdt leaves the sensor's orientation alone
   orientation: number;
-};
+}&Source);
 
 export type Response = {
   id: number;
@@ -141,6 +140,8 @@ export type Response = {
   // colour's white red, green, blue and exposure, see wasm_spot_white
   spotWhite?: number[];
   ms: number;
+  // where the time went, in milliseconds by phase, for profiling
+  timing?: Record<string, number>;
 }|{
   id: number;
   ok: false;
@@ -148,10 +149,11 @@ export type Response = {
 };
 
 /** The name an engine key's file has in the engine's file system, under /img. */
-export function fileName(key: string): string {
+export function getFileName(key: string): string {
   return key.replace(/[^A-Za-z0-9_.-]/g, '_');
 }
 
-export function editLine(e: Edit): string {
+/** An edit as a vkdt config line. */
+export function formatEditLine(e: Edit): string {
   return `param:${e.module}:${e.inst}:${e.name}:${e.values.join(':')}`;
 }

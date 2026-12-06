@@ -1,13 +1,20 @@
-// Estimates the noise profile vkdt's denoise needs from the raw itself. vkdt does this on the GPU
-// with the rawhist and nprof modules (see bin/vkdt-noise-profile), but rawhist accumulates with
-// image atomics, which WebGPU lacks. This is the same computation on the CPU: rawhist's coldumb
-// kernel builds the histogram and nprof's write_sink fits the line.
+// The decoded raws i-raw reads, which graphs of the same file share (see vkdt.patch), and the
+// noise profiles vkdt's denoise needs, estimated from the raws themselves.
+//
+// vkdt estimates profiles on the GPU with the rawhist and nprof modules (see
+// bin/vkdt-noise-profile), but rawhist accumulates with image atomics, which WebGPU lacks. This is
+// the same computation on the CPU: rawhist's coldumb kernel builds the histogram and nprof's
+// write_sink fits the line.
 
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <string>
 #include <vector>
+
+#include <emscripten.h>
 
 #include "RawSpeed-API.h"
 
@@ -16,7 +23,15 @@ namespace {
 // rawhist's output width, see modify_roi_out in src/pipe/modules/rawhist/main.c
 constexpr int kBins = 1000;
 
-std::unique_ptr<rawspeed::CameraMetaData> meta;
+struct Raw {
+  std::shared_ptr<rawspeed::RawDecoder> decoder;
+  // 0 while unknown, 1 once a and b hold the profile, and -1 when the raw has none
+  int profiled = 0;
+  float a = 0, b = 0;
+};
+
+// by the path i-raw loads them from
+std::map<std::string, Raw> raws;
 
 struct Histogram {
   std::vector<double> count, m1, m2;
@@ -86,34 +101,10 @@ void fit(const Histogram &h, float *a_out, float *b_out) {
   *b_out = b;
 }
 
-}  // namespace
-
-extern "C" {
-
-/** Estimates vkdt's noise model parameters for the raw at path. Returns 0 on success. */
-int wasm_noise_profile(const char *path, float *a, float *b) {
+// Estimates vkdt's noise model parameters for a decoded raw. Returns whether it could.
+bool profile(rawspeed::RawImage r, float *a, float *b) {
   try {
-    if(!meta) meta = std::make_unique<rawspeed::CameraMetaData>("/data/cameras.xml");
-    FILE *f = fopen(path, "rb");
-    if(!f) return 1;
-    fseek(f, 0, SEEK_END);
-    const long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    std::vector<uint8_t> data(size);
-    const size_t read = fread(data.data(), 1, size, f);
-    fclose(f);
-    if(read != static_cast<size_t>(size)) return 1;
-
-    rawspeed::Buffer buffer(data.data(), static_cast<rawspeed::Buffer::size_type>(size));
-    rawspeed::RawParser parser(buffer);
-    auto decoder = parser.getDecoder(meta.get());
-    if(!decoder) return 1;
-    decoder->failOnUnknown = false;
-    decoder->checkSupport(meta.get());
-    decoder->decodeRaw();
-    decoder->decodeMetaData(meta.get());
-    rawspeed::RawImage r = decoder->mRaw;
-    if(!r->isCFA || r->getDataType() != rawspeed::RawImageType::UINT16) return 1;
+    if(!r->isCFA || r->getDataType() != rawspeed::RawImageType::UINT16) return false;
     if(!r->blackLevelSeparate) r->calculateBlackAreas();
 
     // rawhist reads the 16-bit raw through a unorm texture but scales black and white by 2^16.
@@ -151,7 +142,7 @@ int wasm_noise_profile(const char *path, float *a, float *b) {
             gx[n] = x;
             gy[n++] = y;
           }
-      if(n < 2) return 1;
+      if(n < 2) return false;
       for(int y = 0; y + 1 < ht; y += 2)
         for(int x = 0; x + 1 < wd; x += 2) {
           const double v0 = at(x + gx[0], y + gy[0]), v1 = at(x + gx[1], y + gy[1]);
@@ -159,11 +150,40 @@ int wasm_noise_profile(const char *path, float *a, float *b) {
         }
     }
     fit(h, a, b);
-    return 0;
+    return true;
   } catch(const std::exception &e) {
     fprintf(stderr, "[vkdt_wasm] noise profile: %s\n", e.what());
-    return 1;
+    return false;
   }
 }
+
+}  // namespace
+
+/** The decoded raw of the file at path, if a graph has loaded it since wasm_forget. */
+std::shared_ptr<rawspeed::RawDecoder> wasm_raw_get(const char *path) {
+  const auto it = raws.find(path);
+  return it == raws.end() ? nullptr : it->second.decoder;
+}
+
+void wasm_raw_put(const char *path, std::shared_ptr<rawspeed::RawDecoder> decoder) {
+  raws[path] = Raw{std::move(decoder)};
+}
+
+/** Estimates vkdt's noise model parameters for the raw at path. Returns 0 on success. */
+int wasm_raw_noise(const char *path, float *a, float *b) {
+  const auto it = raws.find(path);
+  if(it == raws.end()) return 1;
+  Raw &raw = it->second;
+  if(!raw.profiled) raw.profiled = profile(raw.decoder->mRaw, &raw.a, &raw.b) ? 1 : -1;
+  *a = raw.a;
+  *b = raw.b;
+  return raw.profiled < 0;
+}
+
+extern "C" {
+
+/** Drops the decoded raw of the file at path, for when the file goes away. */
+EMSCRIPTEN_KEEPALIVE
+void wasm_forget(const char *path) { raws.erase(path); }
 
 }  // extern "C"

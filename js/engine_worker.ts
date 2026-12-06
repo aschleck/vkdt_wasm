@@ -1,34 +1,36 @@
 import { rasterise } from './brush';
 import { drawOriented } from './orientation';
-import { Edit, editLine, fileName, ModuleState, Region, Request, Response, Slot } from './protocol';
-import { drawWaveform, Waveform } from './waveform';
+import { Presenter } from './present';
+import { Edit, formatEditLine, getFileName, ModuleState, Region, Request, Response, Slot, Source } from './protocol';
+import { Waveform } from './waveform';
 
-// wasm_open's numbers for the slots
-const SLOTS: Slot[] = ['fit', 'full'];
+// Keep in sync with WASM_FIT, WASM_FULL and WASM_SCRATCH in cc/engine.c.
+const SLOTS: Record<Slot, number> = {fit: 0, full: 1};
+const SCRATCH = 2;
 
 // The subset of the Emscripten module built by //cc:engine that we call. Functions listed in
 // JSPI_EXPORTS return promises because they wait on the GPU.
 interface EngineModule {
-  HEAPU8: Uint8Array;
+  HEAP32: Int32Array;
+  HEAPF32: Float32Array;
   FS: {
     writeFile(path: string, data: Uint8Array): void;
     unlink(path: string): void;
     mkdir(path: string): void;
   };
+  // library_wvk.js's device and the objects it keeps by id
+  wvk: {device: GPUDevice, objects: unknown[], stats: Record<string, number>};
   _wasm_init(): Promise<number>;
   _wasm_open(slot: number, path: number, maxWidth: number, maxHeight: number, graph: number,
             extra: number, disabled: number): Promise<number>;
-  _wasm_render(path: number, maxWidth: number, maxHeight: number, graph: number, extra: number,
-              disabled: number): Promise<number>;
-  _wasm_set_params(edits: number): Promise<number>;
-  _wasm_ui_callback(module: number, inst: number, param: number, arg: number): number;
-  _wasm_state_json(): number;
-  _wasm_output(inst: number): number;
-  _wasm_output_width(inst: number): number;
-  _wasm_output_height(inst: number): number;
-  _wasm_full_size(): number;
+  _wasm_close(slot: number): Promise<void>;
+  _wasm_forget(path: number): void;
+  _wasm_set_params(slot: number, edits: number): Promise<number>;
+  _wasm_ui_callback(slot: number, module: number, inst: number, param: number, arg: number): number;
+  _wasm_state_json(slot: number): number;
+  _wasm_output(slot: number, out: number): number;
+  _wasm_spot_white(slot: number, out: number): Promise<number>;
   _wasm_dispatch_stats(): number;
-  _wasm_spot_white(out: number): Promise<number>;
   _malloc(size: number): number;
   _free(ptr: number): void;
   stringToNewUTF8(s: string): number;
@@ -38,26 +40,24 @@ interface EngineModule {
 // i-brush's read_source calls this, see cc/modules/i-brush/main.c
 (self as unknown as {wasmRasteriseBrush: typeof rasterise}).wasmRasteriseBrush = rasterise;
 
-let engine: Promise<EngineModule>|undefined;
-// the image currently in the engine's file system
-let loaded: string|undefined;
+let engine: Promise<{m: EngineModule, presenter: Presenter}>|undefined;
 
-function loadEngine(): Promise<EngineModule> {
+function loadEngine(): Promise<{m: EngineModule, presenter: Presenter}> {
   return (engine ??= (async () => {
     const glue = new URL('engine_cc.js', import.meta.url).href;
-    const module = await (await import(/* webpackIgnore: true */ glue)).default() as EngineModule;
-    const err = await module._wasm_init();
+    const m = await (await import(/* webpackIgnore: true */ glue)).default() as EngineModule;
+    const err = await m._wasm_init();
     if (err) {
       throw new Error(err === 2 ? 'WebGPU is unavailable' : `engine failed to start (${err})`);
     }
-    module.FS.mkdir('/img');
-    return module;
+    m.FS.mkdir('/img');
+    return {m, presenter: new Presenter(m.wvk.device)};
   })());
 }
 
 /** Calls fn with C strings that are freed afterwards. */
 async function withStrings<T>(
-    m: EngineModule, strings: string[], fn: (...ptrs: number[]) => Promise<T>): Promise<T> {
+    m: EngineModule, strings: string[], fn: (...ptrs: number[]) => T|Promise<T>): Promise<T> {
   const ptrs = strings.map(s => m.stringToNewUTF8(s));
   try {
     return await fn(...ptrs);
@@ -66,47 +66,80 @@ async function withStrings<T>(
   }
 }
 
-function pathFor(key: string): string {
-  return `/img/${fileName(key)}`;
+function getRawPath(key: string): string {
+  return `/img/${getFileName(key)}`;
 }
 
-// the files other than the loaded image's in the engine's file system
-let extras = new Set<string>();
+// The keys of the raws in the engine's file system. The raws of the photo open for editing stay
+// there until another photo opens, so that reopening it doesn't need to send them again.
+const rawKeys = new Set<string>();
+let editing: {key: string, files: Set<string>}|undefined;
 
-/** The latest image from an output of the graph, main or hist. */
-function output(m: EngineModule, inst = 'main'): ImageData|undefined {
-  const s = m.stringToNewUTF8(inst);
-  try {
-    const wd = m._wasm_output_width(s);
-    const ht = m._wasm_output_height(s);
-    const ptr = m._wasm_output(s);
-    if (!ptr || !wd || !ht) return undefined;
-    // A view of the heap rather than a copy, since createImageBitmap copies anyway. Requests run
-    // one at a time, so nothing changes the pixels before it does, and the heap is never shared
-    // because the engine has no threads.
-    const heap = m.HEAPU8.buffer as ArrayBuffer;
-    return new ImageData(new Uint8ClampedArray(heap, ptr, wd * ht * 4), wd, ht);
-  } finally {
-    m._free(s);
+// Writes the raws a source came with to the engine's file system and returns the keys of every
+// raw the source reads.
+function writeRaws(m: EngineModule, source: Source): Set<string> {
+  const raws = [{key: source.key, bytes: source.bytes}, ...(source.extras ?? [])];
+  for (const {key, bytes} of raws) {
+    if (!bytes || rawKeys.has(key)) continue;
+    m.FS.writeFile(getRawPath(key), new Uint8Array(bytes));
+    rawKeys.add(key);
+  }
+  if (!rawKeys.has(source.key)) throw new Error('image is not loaded');
+  return new Set(raws.map(r => r.key));
+}
+
+async function deleteUnusedRaws(m: EngineModule): Promise<void> {
+  for (const key of rawKeys) {
+    if (editing?.files.has(key)) continue;
+    m.FS.unlink(getRawPath(key));
+    await withStrings(m, [getRawPath(key)], p => m._wasm_forget(p));
+    rawKeys.delete(key);
   }
 }
 
-async function bitmaps(m: EngineModule, waveform?: Waveform, region?: Region):
-    Promise<{bitmap: ImageBitmap, histogram?: ImageBitmap, region?: Region}> {
-  const main = output(m);
-  if (!main) throw new Error('vkdt produced no image');
-  const part = region && clamp(region, main.width, main.height);
+// milliseconds by phase of the request being handled
+let timings: Record<string, number> = {};
+
+async function measureTime<T>(name: string, fn: () => T|Promise<T>): Promise<T> {
+  const start = performance.now();
+  try {
+    return await fn();
+  } finally {
+    timings[name] = (timings[name] ?? 0) + performance.now() - start;
+  }
+}
+
+interface Output {
+  texture: GPUTexture;
+  fullWidth: number;
+  fullHeight: number;
+}
+
+function getOutput(m: EngineModule, slot: number): Output {
+  const out = m._malloc(20);
+  try {
+    if (m._wasm_output(slot, out)) throw new Error('vkdt has no image');
+    const [id, , , fullWidth, fullHeight] = m.HEAP32.subarray(out >> 2, (out >> 2) + 5);
+    return {texture: m.wvk.objects[id] as GPUTexture, fullWidth, fullHeight};
+  } finally {
+    m._free(out);
+  }
+}
+
+function presentOutput(
+    presenter: Presenter, {texture, fullWidth, fullHeight}: Output, waveform?: Waveform,
+    region?: Region) {
+  const part = region && clampRegionToImage(region, texture.width, texture.height);
   return {
-    // copying only part of a full resolution output saves most of the time it takes
-    bitmap: await (part
-        ? createImageBitmap(main, part.x, part.y, part.width, part.height)
-        : createImageBitmap(main)),
-    histogram: waveform ? await createImageBitmap(drawWaveform(main, waveform)) : undefined,
+    bitmap: presenter.copyToBitmap(texture, part),
+    histogram: waveform && presenter.drawWaveform(texture, waveform),
     region: part,
+    fullWidth,
+    fullHeight,
   };
 }
 
-function clamp(r: Region, width: number, height: number): Region {
+function clampRegionToImage(r: Region, width: number, height: number): Region {
   const x = Math.max(0, Math.min(width - 1, Math.floor(r.x)));
   const y = Math.max(0, Math.min(height - 1, Math.floor(r.y)));
   return {
@@ -117,107 +150,118 @@ function clamp(r: Region, width: number, height: number): Region {
   };
 }
 
-function fullSize(m: EngineModule): {fullWidth: number, fullHeight: number} {
-  const packed = m._wasm_full_size();
-  return {fullWidth: packed & 0xffff, fullHeight: packed >>> 16};
-}
-
-function state(m: EngineModule): ModuleState[] {
-  return JSON.parse(m.UTF8ToString(m._wasm_state_json())) as ModuleState[];
-}
-
-function extra(edits: Edit[]): string {
-  return edits.map(editLine).join('\n');
-}
-
-async function handle(request: Request): Promise<Response> {
-  const m = await loadEngine();
+function readModuleState(m: EngineModule, slot: number): ModuleState[] {
   const start = performance.now();
-  if (request.kind === 'open') {
-    const path = pathFor(request.key);
-    if (request.bytes) {
-      const keep = new Set((request.extras ?? []).map(e => e.key));
-      if (loaded && !keep.has(loaded)) m.FS.unlink(pathFor(loaded));
-      for (const key of extras) {
-        if (!keep.has(key) && key !== request.key) m.FS.unlink(pathFor(key));
-      }
-      m.FS.writeFile(path, new Uint8Array(request.bytes));
-      loaded = request.key;
-      extras = new Set();
-    } else if (loaded !== request.key) {
-      throw new Error('image is not loaded');
-    }
-    for (const {key, bytes} of request.extras ?? []) {
-      if (!extras.has(key)) m.FS.writeFile(pathFor(key), new Uint8Array(bytes));
-      extras.add(key);
-    }
-    const err = await withStrings(
-        m, [path, request.graph, extra(request.edits), request.disabled.join('\n')],
-        (p, g, e, d) => m._wasm_open(
-            SLOTS.indexOf(request.slot), p, request.maxWidth, request.maxHeight, g, e, d));
-    if (err) throw new Error(`vkdt failed to process the image (${err})`);
-    return {
-      id: request.id, ok: true, ...await bitmaps(m, request.waveform), ...fullSize(m), state: state(m),
-      ms: performance.now() - start,
-    };
-  } else if (request.kind === 'set') {
-    // module:inst:name:values with comma separated values, see wasm_set_params
-    const lines = request.edits.map(e => `${e.module}:${e.inst}:${e.name}:${e.values.join(',')}`);
-    const err = await withStrings(m, [lines.join('\n')], e => m._wasm_set_params(e));
-    if (err) throw new Error(`vkdt failed to apply the edit (${err})`);
-    const stats = m._wasm_dispatch_stats();
-    console.debug(`[vkdt_wasm] ran ${stats >>> 16} dispatches and reused ${stats & 0xffff}`);
-    return {
-      id: request.id, ok: true, ...await bitmaps(m, request.waveform, request.region), ...fullSize(m),
-      state: state(m), ms: performance.now() - start,
-    };
-  } else if (request.kind === 'waveform') {
-    const main = output(m);
-    if (!main) throw new Error('vkdt has no image yet');
-    const histogram = await createImageBitmap(drawWaveform(main, request.waveform));
-    return {id: request.id, ok: true, histogram, ms: performance.now() - start};
-  } else if (request.kind === 'region') {
-    const main = output(m);
-    if (!main) throw new Error('vkdt has no image yet');
-    const part = clamp(request.region, main.width, main.height);
-    const bitmap = await createImageBitmap(main, part.x, part.y, part.width, part.height);
-    return {id: request.id, ok: true, bitmap, region: part, ms: performance.now() - start};
-  } else if (request.kind === 'callback') {
-    const {module, inst, param, arg} = request;
-    const err = await withStrings(
-        m, [module, inst, param], (a, b, c) => Promise.resolve(m._wasm_ui_callback(a, b, c, arg)));
-    if (err) throw new Error(`vkdt failed to run ${module}'s callback (${err})`);
-    return {id: request.id, ok: true, state: state(m), ms: performance.now() - start};
-  } else if (request.kind === 'spotWhite') {
-    const out = m._malloc(16);
-    try {
-      const err = await m._wasm_spot_white(out);
-      if (err) throw new Error(`vkdt couldn't measure the white balance spot (${err})`);
-      const spotWhite = [...new Float32Array(m.HEAPU8.buffer, out, 4)];
-      return {id: request.id, ok: true, spotWhite, ms: performance.now() - start};
-    } finally {
-      m._free(out);
-    }
-  } else if (request.kind === 'render') {
-    if (loaded !== request.key) throw new Error('image is not loaded');
-    const err = await withStrings(
-        m, [pathFor(request.key), request.graph, extra(request.edits), request.disabled.join('\n')],
-        (p, g, e, d) => m._wasm_render(p, request.maxWidth, request.maxHeight, g, e, d));
-    if (err) throw new Error(`vkdt failed to render (${err})`);
-    return {id: request.id, ok: true, ...await bitmaps(m), ms: performance.now() - start};
-  } else {
-    if (loaded !== request.key) throw new Error('image is not loaded');
-    const err = await withStrings(
-        m, [pathFor(request.key), request.graph, extra(request.edits), request.disabled.join('\n')],
-        (p, g, e, d) => m._wasm_render(p, 0, 0, g, e, d));
-    if (err) throw new Error(`vkdt failed to export (${err})`);
-    const bitmap = await createImageBitmap(output(m)!);
-    const canvas = drawOriented(bitmap, request.orientation);
-    bitmap.close();
-    const jpeg = await canvas.convertToBlob({type: 'image/jpeg', quality: request.quality});
-    return {id: request.id, ok: true, jpeg, ms: performance.now() - start};
+  const parsed = JSON.parse(m.UTF8ToString(m._wasm_state_json(slot))) as ModuleState[];
+  timings.state = performance.now() - start;
+  return parsed;
+}
+
+function formatEdits(edits: Edit[]): string {
+  return edits.map(formatEditLine).join('\n');
+}
+
+function openGraph(
+    m: EngineModule, slot: number, source: Source, maxWidth: number, maxHeight: number):
+    Promise<number> {
+  return measureTime('engine', () => withStrings(
+      m, [getRawPath(source.key), source.graph, formatEdits(source.edits), source.disabled.join('\n')],
+      (p, g, e, d) => m._wasm_open(slot, p, maxWidth, maxHeight, g, e, d)));
+}
+
+async function measureSpotWhite(m: EngineModule, slot: number): Promise<number[]> {
+  const out = m._malloc(16);
+  try {
+    const err = await measureTime('engine', () => m._wasm_spot_white(slot, out));
+    if (err) throw new Error(`vkdt couldn't measure the white balance spot (${err})`);
+    return [...m.HEAPF32.subarray(out >> 2, (out >> 2) + 4)];
+  } finally {
+    m._free(out);
   }
 }
+
+// Keep in sync with FORMATS in cc/webgpu/library_wvk.js.
+const TEXEL_BYTES: Record<string, number> = {
+  r32float: 4, rg32float: 8, rgba16float: 8, rgba32float: 16, rgba8unorm: 4, r32uint: 4,
+  rgba32uint: 16,
+};
+
+// The size of every texture the engine holds, for profiling.
+function getTextureMegabytes(m: EngineModule): number {
+  let bytes = 0;
+  for (const o of m.wvk.objects) {
+    if (!(o instanceof GPUTexture)) continue;
+    bytes += o.width * o.height * o.depthOrArrayLayers * TEXEL_BYTES[o.format];
+  }
+  return Math.round(bytes / 2 ** 20);
+}
+
+type Result = Omit<Extract<Response, {ok: true}>, 'id'|'ok'|'ms'|'timing'>;
+
+async function handleRequest(m: EngineModule, presenter: Presenter, request: Request): Promise<Result> {
+  if (request.kind === 'open') {
+    const reads = writeRaws(m, request);
+    editing = {
+      key: request.key,
+      // a photo that's reopened only sends the raws the engine doesn't have yet
+      files: new Set([...(editing?.key === request.key ? editing.files : []), ...reads]),
+    };
+    const slot = SLOTS[request.slot];
+    const err = await openGraph(m, slot, request, request.maxWidth, request.maxHeight);
+    await deleteUnusedRaws(m);
+    if (err) throw new Error(`vkdt failed to process the image (${err})`);
+    return {...presentOutput(presenter, getOutput(m, slot), request.waveform), state: readModuleState(m, slot)};
+  } else if (request.kind === 'set') {
+    const slot = SLOTS[request.slot];
+    const err = await measureTime('engine', () => withStrings(
+        m, [formatEdits(request.edits)], e => m._wasm_set_params(slot, e)));
+    if (err) throw new Error(`vkdt failed to apply the edit (${err})`);
+    return {
+      ...presentOutput(presenter, getOutput(m, slot), request.waveform, request.region),
+      state: readModuleState(m, slot),
+    };
+  } else if (request.kind === 'waveform') {
+    const {texture} = getOutput(m, SLOTS[request.slot]);
+    return {histogram: presenter.drawWaveform(texture, request.waveform)};
+  } else if (request.kind === 'region') {
+    const {texture} = getOutput(m, SLOTS[request.slot]);
+    const region = clampRegionToImage(request.region, texture.width, texture.height);
+    return {bitmap: presenter.copyToBitmap(texture, region), region};
+  } else if (request.kind === 'callback') {
+    const {module, inst, param, arg} = request;
+    const slot = SLOTS[request.slot];
+    const err = await withStrings(
+        m, [module, inst, param], (a, b, c) => m._wasm_ui_callback(slot, a, b, c, arg));
+    if (err) throw new Error(`vkdt failed to run ${module}'s callback (${err})`);
+    return {state: readModuleState(m, slot)};
+  } else if (request.kind === 'spotWhite') {
+    return {spotWhite: await measureSpotWhite(m, SLOTS[request.slot])};
+  } else {
+    writeRaws(m, request);
+    try {
+      const [maxWidth, maxHeight] =
+          request.kind === 'render' ? [request.maxWidth, request.maxHeight] : [0, 0];
+      const err = await openGraph(m, SCRATCH, request, maxWidth, maxHeight);
+      if (err) throw new Error(`vkdt failed to render (${err})`);
+      const {bitmap} = presentOutput(presenter, getOutput(m, SCRATCH));
+      if (request.kind === 'render') {
+        return {bitmap, spotWhite: request.spotWhite ? await measureSpotWhite(m, SCRATCH) : undefined};
+      }
+      const canvas = drawOriented(bitmap, request.orientation);
+      bitmap.close();
+      return {
+        jpeg: await measureTime(
+            'encode', () => canvas.convertToBlob({type: 'image/jpeg', quality: request.quality})),
+      };
+    } finally {
+      await m._wasm_close(SCRATCH);
+      await deleteUnusedRaws(m);
+    }
+  }
+}
+
+// Starts the engine before the first request needs it. A failure is reported by that request.
+loadEngine().catch(() => {});
 
 // The engine isn't reentrant, so requests run one at a time.
 let queue = Promise.resolve();
@@ -225,7 +269,20 @@ self.onmessage = (e: MessageEvent<Request>) => {
   queue = queue.then(async () => {
     let response: Response;
     try {
-      response = await handle(e.data);
+      const loading = performance.now();
+      const {m, presenter} = await loadEngine();
+      const start = performance.now();
+      timings = {load: start - loading};
+      const result = await handleRequest(m, presenter, e.data);
+      const dispatches = m._wasm_dispatch_stats();
+      response = {
+        ...result, id: e.data.id, ok: true, ms: performance.now() - start,
+        timing: {
+          ...timings, ...m.wvk.stats, ran: dispatches >>> 16, reused: dispatches & 0xffff,
+          textureMegabytes: getTextureMegabytes(m),
+        },
+      };
+      for (const k of Object.keys(m.wvk.stats)) m.wvk.stats[k] = 0;
     } catch (err) {
       response = {id: e.data.id, ok: false, error: err instanceof Error ? err.message : String(err)};
     }

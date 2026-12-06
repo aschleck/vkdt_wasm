@@ -9,7 +9,9 @@ ts_project(
     srcs = [
         "brush.ts",
         "orientation.ts",
+        "present.ts",
         "protocol.ts",
+        "synthetic_raw.ts",
         "waveform.ts",
     ],
     allow_js = True,

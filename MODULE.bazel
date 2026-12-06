@@ -53,8 +53,9 @@ http_archive(
     name = "vkdt",
     build_file = "//third_party/vkdt:BUILD.vkdt.bazel",
     # Makes dt_no_roi pointer sized, since it goes through varargs as a pointer, adapts i-raw to
-    # the rawspeed we build, which is newer than the one it was written against, and drops
-    # colour's log curves, which call into the deleted shared/oetf.glsl.
+    # the rawspeed we build, which is newer than the one it was written against, has i-raw share
+    # decoded raws between graphs and estimate noise profiles (see //cc:raw), and drops colour's
+    # log curves, which call into the deleted shared/oetf.glsl.
     patch_args = ["-p1"],
     # Deletes vkdt's GPL files so the engine can't build against them. //cc/replacements has
     # our own versions of the ones it needs.

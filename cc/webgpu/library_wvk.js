@@ -9,11 +9,15 @@ addToLibrary({
     device: null,
     objects: [null],
     shaders: [null],
+    // ids in shaders by source, since every graph loads its own copy of each
+    shaderIds: new Map(),
     pipelines: new Map(),
     layouts: new Map(),
     readbacks: [],
     pending: [],
     error: null,
+    // milliseconds and counts since the worker last read them, see engine_worker.ts
+    stats: {submit: 0, wait: 0, map: 0, compile: 0, pipelines: 0, readBytes: 0, textures: 0},
 
     // A view for binding o, which is a GPUTexture or a layer of one (see wvk_js_layer), as a
     // 2d-array view if the shader declares an array.
@@ -97,6 +101,7 @@ addToLibrary({
         groups.get(d.group).push(WVK.layoutEntry(d, format));
       }
       const device = WVK.device;
+      const compileStart = performance.now();
       const maxGroup = Math.max(-1, ...groups.keys());
       const bindGroupLayouts = [];
       for (let g = 0; g <= maxGroup; g++) {
@@ -113,6 +118,8 @@ addToLibrary({
         if (e) console.error(`[wvk] ${shader.label}: ${e.message}`);
       });
       p = {pipeline, bindGroupLayouts};
+      WVK.stats.compile += performance.now() - compileStart;
+      WVK.stats.pipelines++;
       WVK.pipelines.set(key, p);
       return p;
     },
@@ -357,6 +364,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         maxComputeWorkgroupSizeY: l.maxComputeWorkgroupSizeY,
       },
     });
+    // engine_worker.ts reads rendered textures and the stats
+    Module['wvk'] = WVK;
     WVK.device.lost.then(info => console.error(`[wvk] device lost: ${info.message}`));
     WVK.device.onuncapturederror = e => console.error(`[wvk] ${e.error.message}`);
     console.log(`[wvk] WebGPU device with ${requiredFeatures.join(', ') || 'no optional features'}`);
@@ -375,6 +384,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   wvk_js_create_texture__deps: ['$WVK'],
   wvk_js_create_texture: function(wd, ht, format, mips) {
     const u = GPUTextureUsage;
+    WVK.stats.textures++;
     return WVK.put(WVK.device.createTexture({
       size: [Math.max(1, wd), Math.max(1, ht)],
       format: WVK.FORMATS[format],
@@ -395,6 +405,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   wvk_js_create_array_texture__deps: ['$WVK'],
   wvk_js_create_array_texture: function(wd, ht, format, layers) {
     const u = GPUTextureUsage;
+    WVK.stats.textures++;
     const texture = WVK.device.createTexture({
       size: [Math.max(1, wd), Math.max(1, ht), layers],
       format: WVK.FORMATS[format],
@@ -431,7 +442,8 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   wvk_js_create_shader: function(ptr, len, label, writes) {
     const text = new TextDecoder().decode(HEAPU8.subarray(ptr, ptr + len));
     const name = /^\/\/ vkdt (\S+)/.exec(text);
-    const decls = WVK.parseShader(text);
+    const known = WVK.shaderIds.get(text);
+    const decls = known ? WVK.shaders[known].decls : WVK.parseShader(text);
     const masks = HEAPU32.subarray(writes >> 2, (writes >> 2) + 4);
     masks.fill(0);
     for (const d of decls) {
@@ -440,7 +452,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       // the bindings are doubled, see glsl_fix.pl
       if (written && d.group < 4) masks[d.group] |= 1 << (d.binding >> 1);
     }
+    // Pipelines are cached by shader id, so a graph that loads a shader another already did gets
+    // that one's pipelines.
+    if (known) return known;
     WVK.shaders.push({text, decls, label: name ? name[1] : UTF8ToString(label)});
+    WVK.shaderIds.set(text, WVK.shaders.length - 1);
     return WVK.shaders.length - 1;
   },
 
@@ -455,6 +471,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   wvk_js_submit__deps: ['$WVK'],
   wvk_js_submit: function(ptr, count) {
     const device = WVK.device;
+    const submitStart = performance.now();
     const ops = HEAPU32.subarray(ptr >> 2, (ptr >> 2) + count);
     const encoder = device.createCommandEncoder();
     const temporaries = [];
@@ -592,6 +609,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     device.queue.submit([encoder.finish()]);
     const done = device.queue.onSubmittedWorkDone();
     WVK.pending.push(done.then(() => temporaries.forEach(t => t.destroy())));
+    WVK.stats.submit += performance.now() - submitStart;
   },
 
   // Blocks the calling C code until all submitted work and readbacks are done.
@@ -602,13 +620,18 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     const readbacks = WVK.readbacks;
     WVK.pending = [];
     WVK.readbacks = [];
+    const waitStart = performance.now();
     await Promise.all(pending);
+    WVK.stats.wait += performance.now() - waitStart;
+    const mapStart = performance.now();
     await Promise.all(readbacks.map(async r => {
       await r.staging.mapAsync(GPUMapMode.READ);
+      WVK.stats.readBytes += r.size;
       HEAPU8.set(new Uint8Array(r.staging.getMappedRange(), 0, r.size), r.host);
       r.staging.unmap();
       r.staging.destroy();
     }));
+    WVK.stats.map += performance.now() - mapStart;
     return 0;
   },
 });

@@ -1,6 +1,7 @@
 // The C API the browser calls. An image is opened the way vkdt's command line exporter runs it
-// (see src/cli/main.c), with an output module that hands us pixels instead of writing a file, and
-// the graph stays alive afterwards so parameter edits only rerun what vkdt's GUI would.
+// (see src/cli/main.c), with a sink whose input the worker reads as a texture instead of a module
+// that writes a file (see modules/out), and the graph stays alive afterwards so parameter edits
+// only rerun what vkdt's GUI would.
 
 #include <emscripten.h>
 #include <math.h>
@@ -19,57 +20,48 @@
 #include "qvk/qvk.h"
 #include "vulkan_webgpu.h"
 
-// One image per o-wasm instance, see modules/o-wasm/main.c.
-#define WASM_OUTPUTS 4
-static struct {
-  dt_token_t inst;
-  uint8_t *pixels;
-  int wd, ht;
-} outputs[WASM_OUTPUTS];
-
-int wasm_noise_profile(const char *path, float *a, float *b);
-
-// Two graphs of the open image, one that fits the screen and one at full resolution for zooming
-// past it, so that zooming switches between them rather than rebuilding either.
-#define WASM_SLOTS 2
+// Graphs stay open in slots. The first two are the photo being edited, one that fits the screen
+// and one at full resolution for zooming past it, so that zooming switches between them rather
+// than rebuilding either. The last is for one-off renders such as exports and thumbnails, which
+// leave the other two alone.
+#define WASM_SLOTS 3
+#define WASM_FIT 0
+#define WASM_FULL 1
+#define WASM_SCRATCH 2
 // at least as many as a graph has modules
 #define WASM_MODULES 128
-static struct {
+// What a crop module's commit_params made of its automatic crop and rotation, see _run_sizing.
+typedef struct wasm_crop_t {
+  int resolved;
+  float crop[4], rotate;
+} wasm_crop_t;
+
+typedef struct wasm_slot_t {
   dt_graph_t graph;
   int open;
   // demosaics at half size, and the method each module asked for before, see _halve
   int halved;
   int32_t method[WASM_MODULES];
+  // The output's size at full resolution over its size while halved. This isn't quite 2, because
+  // modules that trim a fixed number of pixels trim as many from the half size image.
+  double full_scale[2];
+  wasm_crop_t crop[WASM_MODULES];
   // what it was built from, see wasm_open
   char *path, *cfg;
   int max_wd, max_ht;
-} slots[WASM_SLOTS];
-// the slot wasm_open last opened, which the other calls work on
-static int cur;
-static dt_graph_t *graph = &slots[0].graph;
-#define graph_open (slots[cur].open)
+} wasm_slot_t;
+static wasm_slot_t slots[WASM_SLOTS];
 // wasm_state_json's result, its length and its allocation
 static char *json;
 static size_t json_len, json_cap;
 
-static int _output(dt_token_t inst) {
-  for(int i = 0; i < WASM_OUTPUTS; i++)
-    if(outputs[i].inst == inst) return i;
-  for(int i = 0; i < WASM_OUTPUTS; i++)
-    if(!outputs[i].inst) {
-      outputs[i].inst = inst;
-      return i;
-    }
-  return 0;
-}
+// The slot whose graph the full slot uses. A raw too small for _halve fits the screen at full
+// resolution, and then one graph serves as both rather than two that only differ in name.
+static int full = WASM_FULL;
 
-void wasm_vkdt_output(dt_token_t inst, const void *rgba, int wd, int ht) {
-  const int i = _output(inst);
-  free(outputs[i].pixels);
-  outputs[i].pixels = malloc((size_t)wd * ht * 4);
-  memcpy(outputs[i].pixels, rgba, (size_t)wd * ht * 4);
-  outputs[i].wd = wd;
-  outputs[i].ht = ht;
+static wasm_slot_t *_slot(int slot) {
+  if(slot == WASM_FULL) slot = full;
+  return slot >= 0 && slot < WASM_SLOTS && slots[slot].open ? slots + slot : NULL;
 }
 
 EMSCRIPTEN_KEEPALIVE
@@ -88,15 +80,19 @@ int wasm_init(void) {
  * the methods they had in method by module. Returns whether it did.
  *
  * This is the only way a graph renders smaller than the raw. i-raw marks its size hard_fwd and
- * demosaic passes that on, which beats the hard_bck size o-wasm asks for (see dt_roi_stronger), so
- * everything after demosaic runs at its size and o-wasm gets that too.
+ * demosaic passes that on, which beats the hard_bck size out asks for (see dt_roi_stronger), so
+ * everything after demosaic runs at its size and out gets that too.
  */
-static int _halve(dt_graph_t *g, int32_t *method, int max_wd, int max_ht) {
+static int _halve(dt_graph_t *g, int32_t *method, int max_wd, int max_ht, int *full_size) {
   const int raw = dt_module_get(g, dt_token("i-raw"), dt_token("main"));
+  const int out = dt_module_get(g, dt_token("out"), dt_token("main"));
   // only works out sizes, and i-raw keeps the raw it reads for the run after
-  if(max_wd <= 0 || max_ht <= 0 || raw < 0 || dt_graph_run(g, s_graph_run_roi)) return 0;
+  if(max_wd <= 0 || max_ht <= 0 || raw < 0 || out < 0 || dt_graph_run(g, s_graph_run_roi))
+    return 0;
   const dt_roi_t *roi = &g->module[raw].connector[0].roi;
   if(2 * max_wd > roi->full_wd || 2 * max_ht > roi->full_ht) return 0;
+  full_size[0] = g->module[out].connector[0].roi.full_wd;
+  full_size[1] = g->module[out].connector[0].roi.full_ht;
   for(int m = 0; m < g->num_modules && m < WASM_MODULES; m++) {
     dt_module_t *mod = g->module + m;
     if(mod->name != dt_token("demosaic")) continue;
@@ -106,6 +102,46 @@ static int _halve(dt_graph_t *g, int32_t *method, int max_wd, int max_ht) {
     p[0] = HALF_SIZE;
   }
   return 1;
+}
+
+static int _run(dt_graph_t *graph, dt_graph_run_t flags) {
+  return dt_graph_run(graph, flags | s_graph_run_record_cmd_buf | s_graph_run_wait_done);
+}
+
+/**
+ * Runs g with flags that make vkdt work out its sizes.
+ *
+ * crop's defaults stand for the whole image at the raw's orientation, less a margin of three
+ * pixels at the size it runs at, and its commit_params writes what that came to back into the
+ * params. Sizing from those gives another margin than sizing from the defaults did, so the
+ * defaults go back first wherever the params are still what commit_params wrote.
+ */
+static VkResult _run_sizing(dt_graph_t *g, dt_graph_run_t flags, wasm_crop_t *crops) {
+  const float auto_crop[4] = {1.0f, 3.0f, 3.0f, 7.0f}, auto_rotate = 1337.0f;
+  for(int m = 0; m < g->num_modules && m < WASM_MODULES; m++) {
+    dt_module_t *mod = g->module + m;
+    if(mod->name != dt_token("crop")) continue;
+    float *crop = (float *)dt_module_param_float(mod, dt_module_get_param(mod->so, dt_token("crop")));
+    float *rotate =
+        (float *)dt_module_param_float(mod, dt_module_get_param(mod->so, dt_token("rotate")));
+    if(crops[m].resolved && !memcmp(crop, crops[m].crop, sizeof(crops[m].crop))
+       && rotate[0] == crops[m].rotate) {
+      memcpy(crop, auto_crop, sizeof(auto_crop));
+      rotate[0] = auto_rotate;
+    }
+    crops[m].resolved = rotate[0] == auto_rotate;
+  }
+  const VkResult res = _run(g, flags);
+  for(int m = 0; m < g->num_modules && m < WASM_MODULES; m++) {
+    dt_module_t *mod = g->module + m;
+    if(mod->name != dt_token("crop") || !crops[m].resolved) continue;
+    memcpy(crops[m].crop,
+           dt_module_param_float(mod, dt_module_get_param(mod->so, dt_token("crop"))),
+           sizeof(crops[m].crop));
+    crops[m].rotate =
+        dt_module_param_float(mod, dt_module_get_param(mod->so, dt_token("rotate")))[0];
+  }
+  return res;
 }
 
 // Reads each of the newline separated config lines in lines that start with prefix, or all of
@@ -131,7 +167,7 @@ static void _read_lines(dt_graph_t *g, const char *lines, const char *prefix) {
  */
 static VkResult _build(dt_graph_t *g, int reuse, const char *path, int max_wd, int max_ht,
                        const char *graph_cfg, const char *extra, const char *disabled,
-                       int *halved, int32_t *method) {
+                       int *halved, int32_t *method, double *full_scale, wasm_crop_t *crops) {
   if(reuse) {
     for(int m = 0; m < g->num_modules; m++) dt_module_reset_params(g->module + m);
     _read_lines(g, graph_cfg, "param:");
@@ -165,96 +201,89 @@ static VkResult _build(dt_graph_t *g, int reuse, const char *path, int max_wd, i
   }
   free(off);
   for(int m = 0; m < g->num_modules; m++) dt_module_keyframe_post_update(g->module + m);
-  const int out = dt_module_get(g, dt_token("o-wasm"), dt_token("main"));
+  const int out = dt_module_get(g, dt_token("out"), dt_token("main"));
   if(out < 0) return VK_INCOMPLETE;
   g->module[out].connector[0].max_wd = max_wd;
   g->module[out].connector[0].max_ht = max_ht;
   g->frame = 0;
-  if(halved) *halved = _halve(g, method, max_wd, max_ht);
-  return dt_graph_run(g, s_graph_run_all);
-}
-
-// Prepends the raw's noise profile to extra, since without one vkdt's denoise has nothing to go
-// on (see noise.cc). Returns a string to free, or NULL when extra is fine as it is.
-static char *_with_noise(const char *path, const char **extra) {
-  static char profiled[1024];
-  static float noise_a, noise_b;
-  if(strstr(*extra, "param:i-raw:main:noise")) return NULL;
-  if(strcmp(profiled, path) && !wasm_noise_profile(path, &noise_a, &noise_b))
-    snprintf(profiled, sizeof(profiled), "%s", path);
-  char *lines = NULL;
-  if(!strcmp(profiled, path) &&
-     asprintf(&lines, "param:i-raw:main:noise a:%g\nparam:i-raw:main:noise b:%g\n%s", noise_a,
-              noise_b, *extra) >= 0)
-    *extra = lines;
-  return lines;
+  int full_size[2];
+  *halved = _halve(g, method, max_wd, max_ht, full_size);
+  const VkResult res = _run_sizing(g, s_graph_run_all, crops);
+  const dt_roi_t *roi = &g->module[out].connector[0].roi;
+  if(*halved && roi->full_wd > 0 && roi->full_ht > 0) {
+    full_scale[0] = (double)full_size[0] / roi->full_wd;
+    full_scale[1] = (double)full_size[1] / roi->full_ht;
+  }
+  return res;
 }
 
 static int _same(const char *a, const char *b) { return a && b && !strcmp(a, b); }
 
+static void _close(wasm_slot_t *s) {
+  if(s->open) dt_graph_cleanup(&s->graph);
+  s->open = 0;
+}
+
 /**
- * Opens the raw at path with graph_cfg, a vkdt graph whose input is i-raw:main and whose output
- * is o-wasm:main, and renders it to fit within max_wd by max_ht, 0 for full size. extra holds
- * newline separated vkdt config lines, such as "param:colour:01:exposure:1.0", applied over it,
- * and disabled the newline separated module:inst of modules to bypass. The graph stays open in
- * slot for wasm_set_params and the rest, which work on the slot last opened.
+ * Opens the raw at path in slot with graph_cfg, a vkdt graph whose input is i-raw:main and whose
+ * output is out:main, and renders it to fit within max_wd by max_ht, 0 for full size. extra
+ * holds newline separated vkdt config lines, such as "param:colour:01:exposure:1.0", applied over
+ * it, and disabled the newline separated module:inst of modules to bypass. The graph stays open
+ * until wasm_close or until another raw opens in its slot. Opening another raw at full size
+ * also closes the fit slot.
  */
 EMSCRIPTEN_KEEPALIVE
 int wasm_open(int slot, const char *path, int max_wd, int max_ht, const char *graph_cfg,
              const char *extra, const char *disabled) {
   if(slot < 0 || slot >= WASM_SLOTS) return VK_ERROR_INITIALIZATION_FAILED;
-  for(int i = 0; i < WASM_SLOTS; i++) {
-    // a graph of another image only holds memory
-    if(i == slot || !slots[i].open || _same(slots[i].path, path)) continue;
-    dt_graph_cleanup(&slots[i].graph);
-    slots[i].open = 0;
+  // A graph of another photo only holds memory. The full size one stays until this photo opens
+  // at full size, because its graph then takes over the textures, which costs far less than
+  // setting up new ones.
+  if(slot == WASM_FULL && !_same(slots[WASM_FIT].path, path)) _close(slots + WASM_FIT);
+  const wasm_slot_t *fit = slots + WASM_FIT;
+  if(slot == WASM_FULL) {
+    full = fit->open && !fit->halved ? WASM_FIT : WASM_FULL;
+    if(full == WASM_FIT) {
+      _close(slots + WASM_FULL);
+      slot = WASM_FIT;
+      // the size it has, at which it stays unhalved
+      max_wd = fit->max_wd;
+      max_ht = fit->max_ht;
+    }
   }
-  cur = slot;
-  graph = &slots[slot].graph;
-  const int reuse = slots[slot].open && _same(slots[slot].path, path)
-      && _same(slots[slot].cfg, graph_cfg) && slots[slot].max_wd == max_wd
-      && slots[slot].max_ht == max_ht;
-  if(slots[slot].open && !reuse) dt_graph_cleanup(graph);
-  slots[slot].open = 0;
-  char *lines = _with_noise(path, &extra);
-  const VkResult res = _build(graph, reuse, path, max_wd, max_ht, graph_cfg, extra, disabled,
-                              &slots[slot].halved, slots[slot].method);
-  free(lines);
+  wasm_slot_t *s = slots + slot;
+  const int reuse = s->open && _same(s->path, path) && _same(s->cfg, graph_cfg)
+      && s->max_wd == max_wd && s->max_ht == max_ht;
+  if(!reuse) _close(s);
+  s->open = 0;
+  const VkResult res = _build(&s->graph, reuse, path, max_wd, max_ht, graph_cfg, extra, disabled,
+                              &s->halved, s->method, s->full_scale, s->crop);
   if(res != VK_SUCCESS) {
-    dt_graph_cleanup(graph);
+    dt_graph_cleanup(&s->graph);
     return res;
   }
-  slots[slot].open = 1;
-  free(slots[slot].path);
-  free(slots[slot].cfg);
-  slots[slot].path = strdup(path);
-  slots[slot].cfg = strdup(graph_cfg);
-  slots[slot].max_wd = max_wd;
-  slots[slot].max_ht = max_ht;
+  s->open = 1;
+  free(s->path);
+  free(s->cfg);
+  s->path = strdup(path);
+  s->cfg = strdup(graph_cfg);
+  s->max_wd = max_wd;
+  s->max_ht = max_ht;
+  if(slot == WASM_FIT && s->halved) full = WASM_FULL;
   return res;
 }
 
-/**
- * Renders the raw as wasm_open does but into a graph of its own, leaving the open ones alone. 0
- * for max_wd and max_ht renders at full size.
- */
 EMSCRIPTEN_KEEPALIVE
-int wasm_render(const char *path, int max_wd, int max_ht, const char *graph_cfg,
-               const char *extra, const char *disabled) {
-  char *lines = _with_noise(path, &extra);
-  dt_graph_t g;
-  int halved;
-  const VkResult res =
-      _build(&g, 0, path, max_wd, max_ht, graph_cfg, extra, disabled, &halved, NULL);
-  dt_graph_cleanup(&g);
-  free(lines);
-  return res;
+void wasm_close(int slot) {
+  // the fit slot's graph isn't the full slot's to close
+  if(slot == WASM_FULL && full != WASM_FULL) return;
+  if(slot >= 0 && slot < WASM_SLOTS) _close(slots + slot);
 }
 
-// Sets a parameter on the open graph from comma separated values and adds the run flags vkdt's
-// GUI would use for the change (see src/gui/dragkey.h) to flags. Unknown parameters are ignored.
-static void _set_param(const char *module, const char *inst, const char *name, const char *values,
-                      dt_graph_run_t *flags) {
+// Sets a parameter from colon separated values and adds the run flags vkdt's GUI would use for
+// the change (see src/gui/dragkey.h) to flags. Unknown parameters are ignored.
+static void _set_param(dt_graph_t *graph, const char *module, const char *inst, const char *name,
+                      char *values, dt_graph_run_t *flags) {
   const int m = dt_module_get(graph, dt_token(module), dt_token(inst));
   if(m < 0) return;
   dt_module_t *mod = graph->module + m;
@@ -262,21 +291,26 @@ static void _set_param(const char *module, const char *inst, const char *name, c
   if(p < 0) return;
   const dt_ui_param_t *param = mod->so->param[p];
 
-  float oldval = 0.0f;
-  char *copy = strdup(values);
+  // the first value before the edit, which check_params reads as the param's type
+  union { float f; int32_t i; } oldval = {0};
   int i = 0;
-  for(char *v = strtok(copy, ","); v && i < param->cnt; v = strtok(NULL, ","), i++) {
+  char *save;
+  if(param->type == dt_token("string")) {
+    snprintf((char *)(mod->param + param->offset), param->cnt, "%s", values);
+    values = NULL;
+  }
+  for(char *v = values ? strtok_r(values, ":", &save) : NULL; v && i < param->cnt;
+      v = strtok_r(NULL, ":", &save), i++) {
     if(param->type == dt_token("float")) {
       float *f = (float *)(mod->param + param->offset);
-      if(i == 0) oldval = f[0];
+      if(i == 0) oldval.f = f[0];
       f[i] = strtof(v, NULL);
     } else if(param->type == dt_token("int")) {
       int32_t *n = (int32_t *)(mod->param + param->offset);
-      if(i == 0) oldval = n[0];
+      if(i == 0) oldval.i = n[0];
       n[i] = atoi(v);
     }
   }
-  free(copy);
 
   *flags |= s_graph_run_record_cmd_buf;
   if(mod->so->check_params) *flags |= mod->so->check_params(mod, p, 0, &oldval);
@@ -287,43 +321,48 @@ static void _set_param(const char *module, const char *inst, const char *name, c
     *flags |= s_graph_run_all;
 }
 
-static int _run(dt_graph_run_t flags) {
-  return dt_graph_run(graph, flags | s_graph_run_record_cmd_buf | s_graph_run_download_sink
-                                  | s_graph_run_wait_done);
-}
-
 /**
- * Sets several parameters and reruns the graph once. Each line of edits is
- * module:inst:name:values, with the values comma separated.
+ * Sets several parameters of the graph in slot and reruns it once. Each line of edits is a vkdt
+ * config line, param:module:inst:name:values, as wasm_open's extra takes.
  */
 EMSCRIPTEN_KEEPALIVE
-int wasm_set_params(const char *edits) {
-  if(!graph_open) return 1;
+int wasm_set_params(int slot, const char *edits) {
+  wasm_slot_t *s = _slot(slot);
+  if(!s) return 1;
+  dt_graph_t *graph = &s->graph;
   char *copy = strdup(edits);
   dt_graph_run_t flags = 0;
   char *save;
   for(char *line = strtok_r(copy, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
-    char *fields[4] = {0};
-    char *field_save;
+    // param, module, inst, name, and then the values, which keep their colons
+    char *fields[5] = {0};
     int n = 0;
-    for(char *f = strtok_r(line, ":", &field_save); f && n < 4; f = strtok_r(NULL, ":", &field_save))
-      fields[n++] = f;
-    if(n < 4) continue;
-    _set_param(fields[0], fields[1], fields[2], fields[3], &flags);
+    for(char *f = line; f && n < 5; n++) {
+      fields[n] = f;
+      f = n < 4 ? strchr(f, ':') : NULL;
+      if(f) *f++ = 0;
+    }
+    if(n < 5 || strcmp(fields[0], "param")) continue;
+    _set_param(graph, fields[1], fields[2], fields[3], fields[4], &flags);
+    // a crop that was asked for stays as it is, even where it matches the automatic one
+    const int m = dt_module_get(graph, dt_token(fields[1]), dt_token(fields[2]));
+    if(m >= 0 && m < WASM_MODULES && !strcmp(fields[1], "crop")
+       && (!strcmp(fields[3], "crop") || !strcmp(fields[3], "rotate")))
+      s->crop[m].resolved = 0;
   }
   free(copy);
-  if(slots[cur].halved) {
+  if(s->halved) {
     // an edit to the method is the one to report, see wasm_state_json
     for(int m = 0; m < graph->num_modules && m < WASM_MODULES; m++) {
       dt_module_t *mod = graph->module + m;
       if(mod->name != dt_token("demosaic")) continue;
       int32_t *p =
           (int32_t *)dt_module_param_int(mod, dt_module_get_param(mod->so, dt_token("method")));
-      if(p[0] != HALF_SIZE) slots[cur].method[m] = p[0];
+      if(p[0] != HALF_SIZE) s->method[m] = p[0];
       p[0] = HALF_SIZE;
     }
   }
-  return _run(flags);
+  return flags & s_graph_run_roi ? _run_sizing(graph, flags, s->crop) : _run(graph, flags);
 }
 
 static void _json(const char *format, ...) {
@@ -354,14 +393,16 @@ static void _json_string(const char *s) {
 }
 
 /**
- * Describes every module in the open graph: its parameters, their widgets from params.ui, and
+ * Describes every module of the graph in slot: its parameters, their widgets from params.ui, and
  * their current values.
  */
 EMSCRIPTEN_KEEPALIVE
-const char *wasm_state_json(void) {
+const char *wasm_state_json(int slot) {
+  wasm_slot_t *s = _slot(slot);
+  dt_graph_t *graph = s ? &s->graph : NULL;
   json_len = 0;
   _json("[");
-  for(int m = 0; graph_open && m < graph->num_modules; m++) {
+  for(int m = 0; s && m < graph->num_modules; m++) {
     dt_module_t *mod = graph->module + m;
     if(!mod->so || mod->name == 0) continue;
     _json("%s{\"module\":\"%" PRItkn "\",\"inst\":\"%" PRItkn "\",\"params\":[", m ? "," : "",
@@ -396,9 +437,9 @@ const char *wasm_state_json(void) {
         while(cnt > 1 && !bits[cnt - 1]) cnt--;
       }
       // a halved graph's demosaic reports the method the look has, see _halve
-      if(slots[cur].halved && mod->name == dt_token("demosaic") && param->name == dt_token("method")
+      if(s->halved && mod->name == dt_token("demosaic") && param->name == dt_token("method")
          && m < WASM_MODULES) {
-        _json("%d", slots[cur].method[m]);
+        _json("%d", s->method[m]);
         cnt = 0;
       }
       for(int i = 0; i < cnt; i++) {
@@ -420,27 +461,34 @@ const char *wasm_state_json(void) {
   return json;
 }
 
-/** The latest image from the output instance inst, such as main or hist. */
-EMSCRIPTEN_KEEPALIVE
-const uint8_t *wasm_output(const char *inst) { return outputs[_output(dt_token(inst))].pixels; }
-EMSCRIPTEN_KEEPALIVE
-int wasm_output_width(const char *inst) { return outputs[_output(dt_token(inst))].wd; }
-EMSCRIPTEN_KEEPALIVE
-int wasm_output_height(const char *inst) { return outputs[_output(dt_token(inst))].ht; }
-
 /**
- * The size the open graph's main output would have at full resolution, as width in the low 16
- * bits and height in the high 16, or 0 when there's no open graph.
+ * Describes the image the graph in slot last rendered. out gets the id library_wvk.js knows its
+ * texture by, its width and height, and then the width and height it would have at full
+ * resolution. Returns 0 on success.
  */
 EMSCRIPTEN_KEEPALIVE
-int wasm_full_size(void) {
-  if(!graph_open) return 0;
-  const int m = dt_module_get(graph, dt_token("o-wasm"), dt_token("main"));
-  if(m < 0) return 0;
-  const dt_roi_t *roi = &graph->module[m].connector[0].roi;
-  // half size demosaic rounds up, so this can be a pixel more than the truth
-  const int scale = slots[cur].halved ? 2 : 1;
-  return ((roi->full_ht * scale) << 16) | (roi->full_wd * scale);
+int wasm_output(int slot, int32_t *out) {
+  wasm_slot_t *s = _slot(slot);
+  if(!s) return 1;
+  dt_graph_t *graph = &s->graph;
+  for(int n = 0; n < graph->num_nodes; n++) {
+    const dt_node_t *node = graph->node + n;
+    if(node->module->name != dt_token("out") || node->module->inst != dt_token("main")) continue;
+    const dt_connector_image_t *img = dt_graph_connector_image(graph, n, 0, 0, graph->double_buffer);
+    if(!img) return 2;
+    const dt_roi_t *roi = &node->connector[0].roi;
+    out[0] = wvk_image_texture(img->image);
+    out[1] = roi->wd;
+    out[2] = roi->ht;
+    out[3] = roi->full_wd;
+    out[4] = roi->full_ht;
+    if(s->halved) {
+      out[3] = (int)(roi->full_wd * s->full_scale[0] + 0.5);
+      out[4] = (int)(roi->full_ht * s->full_scale[1] + 0.5);
+    }
+    return out[0] ? 0 : 2;
+  }
+  return 2;
 }
 
 static void _mul3(const float m[9], const float v[3], float out[3]) {
@@ -448,13 +496,16 @@ static void _mul3(const float m[9], const float v[3], float out[3]) {
 }
 
 /**
- * Works out the white and exposure for colour:01 that balance white as pick:01's spot does, so
+ * Works out the white and exposure for colour:01 that balance white as pick:01's spot does in
+ * the graph in slot, so
  * that the balance carries over to photos without that spot. out gets the white's red, green and
  * blue, then the exposure. Returns 0 on success.
  */
 EMSCRIPTEN_KEEPALIVE
-int wasm_spot_white(float *out) {
-  if(!graph_open) return 1;
+int wasm_spot_white(int slot, float *out) {
+  wasm_slot_t *s = _slot(slot);
+  if(!s) return 1;
+  dt_graph_t *graph = &s->graph;
   const int pm = dt_module_get(graph, dt_token("pick"), dt_token("01"));
   const int cm = dt_module_get(graph, dt_token("colour"), dt_token("01"));
   if(pm < 0 || cm < 0) return 2;
@@ -464,7 +515,7 @@ int wasm_spot_white(float *out) {
   int32_t *grab = (int32_t *)dt_module_param_int(pick, dt_module_get_param(pick->so, dt_token("grab")));
   *grab = 1;
   pick->flags |= s_module_request_write_sink;
-  const int res = _run(s_graph_run_record_cmd_buf);
+  const int res = _run(graph, s_graph_run_record_cmd_buf);
   *grab = 0;
   pick->flags = 0;
   if(res) return 3;
@@ -517,8 +568,10 @@ int wasm_spot_white(float *out) {
  * change params from the last run's state and don't rerun the graph.
  */
 EMSCRIPTEN_KEEPALIVE
-int wasm_ui_callback(const char *module, const char *inst, const char *param, float arg) {
-  if(!graph_open) return 1;
+int wasm_ui_callback(int slot, const char *module, const char *inst, const char *param, float arg) {
+  wasm_slot_t *s = _slot(slot);
+  if(!s) return 1;
+  dt_graph_t *graph = &s->graph;
   const int m = dt_module_get(graph, dt_token(module), dt_token(inst));
   if(m < 0 || !graph->module[m].so->ui_callback) return 2;
   graph->module[m].so->ui_callback(graph->module + m, dt_token(param), arg);

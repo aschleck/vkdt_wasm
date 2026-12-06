@@ -40,5 +40,8 @@ enum {
 /** Acquires the WebGPU device. Blocks until it's ready. */
 VkResult wvk_init(void);
 
+/** The id library_wvk.js keeps an image's texture under in WVK.objects, or 0 without one. */
+int wvk_image_texture(VkImage image);
+
 /** How many dispatches ran and how many were skipped since the last call. */
 void wvk_dispatch_stats(uint32_t *ran, uint32_t *skipped);
