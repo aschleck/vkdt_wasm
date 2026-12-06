@@ -30,12 +30,6 @@
 #define WASM_SCRATCH 2
 // at least as many as a graph has modules
 #define WASM_MODULES 128
-// What a crop module's commit_params made of its automatic crop and rotation, see _run_sizing.
-typedef struct wasm_crop_t {
-  int resolved;
-  float crop[4], rotate;
-} wasm_crop_t;
-
 typedef struct wasm_slot_t {
   dt_graph_t graph;
   int open;
@@ -45,7 +39,6 @@ typedef struct wasm_slot_t {
   // The output's size at full resolution over its size while halved. This isn't quite 2, because
   // modules that trim a fixed number of pixels trim as many from the half size image.
   double full_scale[2];
-  wasm_crop_t crop[WASM_MODULES];
   // what it was built from, see wasm_open
   char *path, *cfg;
   int max_wd, max_ht;
@@ -74,6 +67,40 @@ int wasm_init(void) {
 
 // demosaic's method that bins each 2x2 block into a pixel
 #define HALF_SIZE 2
+
+/**
+ * Replaces the automatic crop of g's crop modules with one that trims margin pixels of their
+ * input's size.
+ *
+ * vkdt's automatic crop trims three pixels at whatever size crop runs at, and crop reads whole
+ * pixels, so a half size graph would show a slightly different part of the photo than the full
+ * size one. A margin that is a whole number of pixels at both sizes keeps them the same. See
+ * get_crop_rot in vkdt's crop/main.c, of which this is the case without rotation, the only one
+ * we reach because i-raw leaves the orientation to the page.
+ */
+static void _fix_auto_crops(dt_graph_t *g, int margin) {
+  const float auto_crop[4] = {1.0f, 3.0f, 3.0f, 7.0f}, auto_rotate = 1337.0f;
+  for(int m = 0; m < g->num_modules; m++) {
+    dt_module_t *mod = g->module + m;
+    if(mod->name != dt_token("crop")) continue;
+    float *crop =
+        (float *)dt_module_param_float(mod, dt_module_get_param(mod->so, dt_token("crop")));
+    float *rotate =
+        (float *)dt_module_param_float(mod, dt_module_get_param(mod->so, dt_token("rotate")));
+    if(memcmp(crop, auto_crop, sizeof(auto_crop)) || rotate[0] != auto_rotate) continue;
+    const dt_roi_t *roi = &mod->connector[0].roi;
+    const float x = roi->full_wd > 400 ? (float)margin / roi->full_wd : 0.0f;
+    const float y = roi->full_ht > 400 ? (float)margin / roi->full_ht : 0.0f;
+    crop[0] = x;
+    crop[1] = 1.0f - x;
+    crop[2] = y;
+    crop[3] = 1.0f - y;
+    rotate[0] = 0.0f;
+  }
+}
+
+// the automatic crop's margin in pixels of the raw, see _fix_auto_crops
+#define CROP_MARGIN 4
 
 /**
  * Switches every demosaic in g to half size when the output fits in half the raw's size, keeping
@@ -108,42 +135,6 @@ static int _run(dt_graph_t *graph, dt_graph_run_t flags) {
   return dt_graph_run(graph, flags | s_graph_run_record_cmd_buf | s_graph_run_wait_done);
 }
 
-/**
- * Runs g with flags that make vkdt work out its sizes.
- *
- * crop's defaults stand for the whole image at the raw's orientation, less a margin of three
- * pixels at the size it runs at, and its commit_params writes what that came to back into the
- * params. Sizing from those gives another margin than sizing from the defaults did, so the
- * defaults go back first wherever the params are still what commit_params wrote.
- */
-static VkResult _run_sizing(dt_graph_t *g, dt_graph_run_t flags, wasm_crop_t *crops) {
-  const float auto_crop[4] = {1.0f, 3.0f, 3.0f, 7.0f}, auto_rotate = 1337.0f;
-  for(int m = 0; m < g->num_modules && m < WASM_MODULES; m++) {
-    dt_module_t *mod = g->module + m;
-    if(mod->name != dt_token("crop")) continue;
-    float *crop = (float *)dt_module_param_float(mod, dt_module_get_param(mod->so, dt_token("crop")));
-    float *rotate =
-        (float *)dt_module_param_float(mod, dt_module_get_param(mod->so, dt_token("rotate")));
-    if(crops[m].resolved && !memcmp(crop, crops[m].crop, sizeof(crops[m].crop))
-       && rotate[0] == crops[m].rotate) {
-      memcpy(crop, auto_crop, sizeof(auto_crop));
-      rotate[0] = auto_rotate;
-    }
-    crops[m].resolved = rotate[0] == auto_rotate;
-  }
-  const VkResult res = _run(g, flags);
-  for(int m = 0; m < g->num_modules && m < WASM_MODULES; m++) {
-    dt_module_t *mod = g->module + m;
-    if(mod->name != dt_token("crop") || !crops[m].resolved) continue;
-    memcpy(crops[m].crop,
-           dt_module_param_float(mod, dt_module_get_param(mod->so, dt_token("crop"))),
-           sizeof(crops[m].crop));
-    crops[m].rotate =
-        dt_module_param_float(mod, dt_module_get_param(mod->so, dt_token("rotate")))[0];
-  }
-  return res;
-}
-
 // Reads each of the newline separated config lines in lines that start with prefix, or all of
 // them without one.
 static void _read_lines(dt_graph_t *g, const char *lines, const char *prefix) {
@@ -167,7 +158,7 @@ static void _read_lines(dt_graph_t *g, const char *lines, const char *prefix) {
  */
 static VkResult _build(dt_graph_t *g, int reuse, const char *path, int max_wd, int max_ht,
                        const char *graph_cfg, const char *extra, const char *disabled,
-                       int *halved, int32_t *method, double *full_scale, wasm_crop_t *crops) {
+                       int *halved, int32_t *method, double *full_scale) {
   if(reuse) {
     for(int m = 0; m < g->num_modules; m++) dt_module_reset_params(g->module + m);
     _read_lines(g, graph_cfg, "param:");
@@ -206,9 +197,11 @@ static VkResult _build(dt_graph_t *g, int reuse, const char *path, int max_wd, i
   g->module[out].connector[0].max_wd = max_wd;
   g->module[out].connector[0].max_ht = max_ht;
   g->frame = 0;
+  // works out the sizes the automatic crops trim their margin from
+  if(dt_graph_run(g, s_graph_run_roi) == VK_SUCCESS) _fix_auto_crops(g, CROP_MARGIN);
   int full_size[2];
   *halved = _halve(g, method, max_wd, max_ht, full_size);
-  const VkResult res = _run_sizing(g, s_graph_run_all, crops);
+  const VkResult res = _run(g, s_graph_run_all);
   const dt_roi_t *roi = &g->module[out].connector[0].roi;
   if(*halved && roi->full_wd > 0 && roi->full_ht > 0) {
     full_scale[0] = (double)full_size[0] / roi->full_wd;
@@ -257,7 +250,7 @@ int wasm_open(int slot, const char *path, int max_wd, int max_ht, const char *gr
   if(!reuse) _close(s);
   s->open = 0;
   const VkResult res = _build(&s->graph, reuse, path, max_wd, max_ht, graph_cfg, extra, disabled,
-                              &s->halved, s->method, s->full_scale, s->crop);
+                              &s->halved, s->method, s->full_scale);
   if(res != VK_SUCCESS) {
     dt_graph_cleanup(&s->graph);
     return res;
@@ -344,11 +337,6 @@ int wasm_set_params(int slot, const char *edits) {
     }
     if(n < 5 || strcmp(fields[0], "param")) continue;
     _set_param(graph, fields[1], fields[2], fields[3], fields[4], &flags);
-    // a crop that was asked for stays as it is, even where it matches the automatic one
-    const int m = dt_module_get(graph, dt_token(fields[1]), dt_token(fields[2]));
-    if(m >= 0 && m < WASM_MODULES && !strcmp(fields[1], "crop")
-       && (!strcmp(fields[3], "crop") || !strcmp(fields[3], "rotate")))
-      s->crop[m].resolved = 0;
   }
   free(copy);
   if(s->halved) {
@@ -362,7 +350,9 @@ int wasm_set_params(int slot, const char *edits) {
       p[0] = HALF_SIZE;
     }
   }
-  return flags & s_graph_run_roi ? _run_sizing(graph, flags, s->crop) : _run(graph, flags);
+  // an edit may have put crop back on automatic
+  _fix_auto_crops(graph, s->halved ? CROP_MARGIN / 2 : CROP_MARGIN);
+  return _run(graph, flags);
 }
 
 static void _json(const char *format, ...) {
