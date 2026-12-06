@@ -1,0 +1,33 @@
+load("@aspect_rules_js//js:defs.bzl", "js_binary", "js_library", "js_test")
+
+js_library(
+    name = "page",
+    srcs = [
+        "check.js",
+        "index.html",
+        "server.mjs",
+    ],
+    data = [
+        "//:dist",
+        "//js",
+    ],
+)
+
+# Opens, edits, renders and exports a raw in headless Chrome and checks that the results agree
+# with each other. Chrome and its GPU are the machine's, so this runs outside the sandbox.
+js_test(
+    name = "engine_test",
+    size = "medium",
+    data = [":page"],
+    entry_point = "run_checks.mjs",
+    tags = [
+        "local",
+        "requires-gpu",
+    ],
+)
+
+js_binary(
+    name = "serve",
+    data = [":page"],
+    entry_point = "serve.mjs",
+)

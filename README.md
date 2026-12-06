@@ -16,11 +16,15 @@ This repository is Claude-slop.
   * `third_party/vkdt/module_wrap.pl` lets vkdt's dlopen'ed modules link into one binary.
 * For WASM, we add several modules to `cc/modules`:
   * `i-brush` for painted masks
-  * `o-wasm`: the sink the worker reads images from
+  * `out`: the sink whose input texture the worker presents
   * `heal`: spot removal, cloning, and healing. `inpaint` isn't WebGPU compatible.
 * JS interoperability is achieved via `js/protocol.ts` and `js/engine_worker.ts`
-  * A request carries a vkdt graph config, ending in `o-wasm:main`, and edits in vkdt's
+  * A request carries a vkdt graph config, ending in `out:main`, and edits in vkdt's
   `param:<module>:<inst>:<name>:<values>` form.
+  * The photo being edited lives in the `fit` and `full` slots. `render` and `export` requests
+    build a graph of their own, so batch work leaves the photo being edited alone.
+  * Images come back as `ImageBitmap`s copied from the sink's texture on the GPU
+    (`js/present.ts`), which also draws the waveform.
 
 ## Building
 
@@ -29,6 +33,24 @@ bazel build //cc:engine //js:worker //third_party/licenses
 ```
 
 Downstream JS/TS libraries can depend on `@vkdt_wasm//js`.
+
+## Testing
+
+```
+bazel test //test:engine_test
+```
+
+This opens, edits, renders and exports a raw in headless Chrome and checks that the results agree
+with each other (`test/check.js`). The engine needs WebGPU, so the test uses the machine's Chrome
+and GPU and runs outside Bazel's sandbox. It finds Chrome in the usual places, or at `CHROME`:
+
+```
+bazel test //test:engine_test --test_env=CHROME=/path/to/chrome --test_env=CHROME_FLAGS="--no-sandbox"
+```
+
+The raw is a synthetic one unless `--test_env=RAW=/path/to/photo.raw` names a real one. To see the
+checks and how long each request took in a browser, run `bazel run //test:serve`, optionally with
+`-- /path/to/photo.raw`, and open the URL it prints.
 
 ## Licensing
 
