@@ -48,8 +48,8 @@ static wasm_slot_t slots[WASM_SLOTS];
 static char *json;
 static size_t json_len, json_cap;
 
-// The slot whose graph the full slot uses. A raw too small for _halve fits the screen at full
-// resolution, and then one graph serves as both rather than two that only differ in name.
+// The slot whose graph the full slot uses. An output too small for _halve fits the screen at
+// full resolution, and then one graph serves as both rather than two that only differ in name.
 static int full = WASM_FULL;
 
 static wasm_slot_t *_slot(int slot) {
@@ -103,23 +103,23 @@ static void _fix_auto_crops(dt_graph_t *g, int margin) {
 #define CROP_MARGIN 4
 
 /**
- * Switches every demosaic in g to half size when the output fits in half the raw's size, keeping
- * the methods they had in method by module. Returns whether it did.
+ * Switches every demosaic in g to half size when fitting the output within max_wd by max_ht
+ * shrinks it to half its size or less, keeping the methods they had in method by module. Returns
+ * whether it did.
  *
  * This is the only way a graph renders smaller than the raw. i-raw marks its size hard_fwd and
  * demosaic passes that on, which beats the hard_bck size out asks for (see dt_roi_stronger), so
  * everything after demosaic runs at its size and out gets that too.
  */
 static int _halve(dt_graph_t *g, int32_t *method, int max_wd, int max_ht, int *full_size) {
-  const int raw = dt_module_get(g, dt_token("i-raw"), dt_token("main"));
   const int out = dt_module_get(g, dt_token("out"), dt_token("main"));
   // only works out sizes, and i-raw keeps the raw it reads for the run after
-  if(max_wd <= 0 || max_ht <= 0 || raw < 0 || out < 0 || dt_graph_run(g, s_graph_run_roi))
-    return 0;
-  const dt_roi_t *roi = &g->module[raw].connector[0].roi;
-  if(2 * max_wd > roi->full_wd || 2 * max_ht > roi->full_ht) return 0;
-  full_size[0] = g->module[out].connector[0].roi.full_wd;
-  full_size[1] = g->module[out].connector[0].roi.full_ht;
+  if(max_wd <= 0 || max_ht <= 0 || out < 0 || dt_graph_run(g, s_graph_run_roi)) return 0;
+  const dt_roi_t *roi = &g->module[out].connector[0].roi;
+  // the output keeps its shape, so the tighter of the two limits sets its scale
+  if(2 * max_wd > roi->full_wd && 2 * max_ht > roi->full_ht) return 0;
+  full_size[0] = roi->full_wd;
+  full_size[1] = roi->full_ht;
   for(int m = 0; m < g->num_modules && m < WASM_MODULES; m++) {
     dt_module_t *mod = g->module + m;
     if(mod->name != dt_token("demosaic")) continue;
