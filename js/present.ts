@@ -122,10 +122,28 @@ export class Presenter {
   private readonly waveforms: Surface;
   private readonly counts: GPUBuffer;
   private readonly params: GPUBuffer;
-  private readonly countPipeline: GPUComputePipeline;
-  private readonly drawPipeline: GPURenderPipeline;
 
-  constructor(private readonly device: GPUDevice) {
+  // Async for the pipelines, which compile as WVK.compile's do, see cc/webgpu/library_wvk.js.
+  static async create(device: GPUDevice): Promise<Presenter> {
+    const draw = device.createShaderModule({code: WAVEFORM_DRAW});
+    const [countPipeline, drawPipeline] = await Promise.all([
+      device.createComputePipelineAsync({
+        layout: 'auto',
+        compute: {module: device.createShaderModule({code: WAVEFORM_COUNT}), entryPoint: 'main'},
+      }),
+      device.createRenderPipelineAsync({
+        layout: 'auto',
+        vertex: {module: draw, entryPoint: 'vertex'},
+        fragment: {module: draw, entryPoint: 'fragment', targets: [{format: FORMAT}]},
+      }),
+    ]);
+    return new Presenter(device, countPipeline, drawPipeline);
+  }
+
+  private constructor(
+      private readonly device: GPUDevice,
+      private readonly countPipeline: GPUComputePipeline,
+      private readonly drawPipeline: GPURenderPipeline) {
     this.images = new Surface(device);
     this.waveforms = new Surface(device);
     this.counts = device.createBuffer({
@@ -135,16 +153,6 @@ export class Presenter {
     this.params = device.createBuffer({
       size: 32,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    this.countPipeline = device.createComputePipeline({
-      layout: 'auto',
-      compute: {module: device.createShaderModule({code: WAVEFORM_COUNT}), entryPoint: 'main'},
-    });
-    const draw = device.createShaderModule({code: WAVEFORM_DRAW});
-    this.drawPipeline = device.createRenderPipeline({
-      layout: 'auto',
-      vertex: {module: draw, entryPoint: 'vertex'},
-      fragment: {module: draw, entryPoint: 'fragment', targets: [{format: FORMAT}]},
     });
   }
 

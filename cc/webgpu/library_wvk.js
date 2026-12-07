@@ -15,6 +15,8 @@ addToLibrary({
     layouts: new Map(),
     readbacks: [],
     pending: [],
+    // pipelines on their way, see compile
+    compiling: [],
     error: null,
     // milliseconds and counts since the worker last read them, see engine_worker.ts
     stats: {submit: 0, wait: 0, map: 0, compile: 0, pipelines: 0, readBytes: 0, textures: 0},
@@ -101,7 +103,6 @@ addToLibrary({
         groups.get(d.group).push(WVK.layoutEntry(d, format));
       }
       const device = WVK.device;
-      const compileStart = performance.now();
       const maxGroup = Math.max(-1, ...groups.keys());
       const bindGroupLayouts = [];
       for (let g = 0; g <= maxGroup; g++) {
@@ -109,19 +110,84 @@ addToLibrary({
       }
       device.pushErrorScope('validation');
       const module = device.createShaderModule({code, label: shader.label});
-      const pipeline = device.createComputePipeline({
+      device.popErrorScope().then(e => {
+        if (e) console.error(`[wvk] ${shader.label}: ${e.message}`);
+      });
+      p = WVK.compile({bindGroupLayouts}, {
         label: shader.label,
         layout: device.createPipelineLayout({bindGroupLayouts}),
         compute: {module, entryPoint: 'main'},
       });
-      device.popErrorScope().then(e => {
-        if (e) console.error(`[wvk] ${shader.label}: ${e.message}`);
-      });
-      p = {pipeline, bindGroupLayouts};
-      WVK.stats.compile += performance.now() - compileStart;
       WVK.stats.pipelines++;
       WVK.pipelines.set(key, p);
       return p;
+    },
+
+    // Compiles a pipeline into p.pipeline, which is there once compiling settles. We don't use
+    // createComputePipeline because Chrome presents no frames of the page that started us while
+    // it compiles one, and a graph's first compiles take seconds.
+    compile(p, descriptor) {
+      WVK.compiling.push(WVK.device.createComputePipelineAsync(descriptor).then(pipeline => {
+        p.pipeline = pipeline;
+      }));
+      return p;
+    },
+
+    // Keep in sync with the ops wvk_js_submit replays.
+    OP_WORDS: {2: 5, 6: 3, 7: 4, 8: 2},
+
+    // A dispatch's bindings by group and binding, from n of them at ops[i].
+    bindings(ops, i, n) {
+      const byKey = new Map();
+      for (let k = 0; k < n; k++, i += 6) {
+        byKey.set(`${ops[i]}:${ops[i + 1]}`, ops.slice(i, i + 6));
+      }
+      return byKey;
+    },
+
+    // The formats of the storage textures bound to a shader, which pick its pipeline.
+    formats(shader, byKey) {
+      const formats = [];
+      for (const d of shader.decls) {
+        if (!d.type.startsWith('texture_storage_2d')) continue;
+        const b = byKey.get(`${d.group}:${d.binding}`);
+        formats.push(b ? WVK.FORMATS[b[5]] : 'rgba16float');
+      }
+      return formats;
+    },
+
+    // The declarations of a shader that are bound to images it updates atomically.
+    mirrored(shader, byKey) {
+      return shader.decls.filter(d => {
+        const b = byKey.get(`${d.group}:${d.binding}`);
+        return b && b[2] === 4 && d.space.startsWith('storage');
+      });
+    },
+
+    // Starts compiling whichever pipelines a submission needs that we don't have.
+    prepare(ops) {
+      let i = 0;
+      while (i < ops.length) {
+        const op = ops[i++];
+        if (op === 1) {
+          const shader = WVK.shaders[ops[i]], n = ops[i + 4];
+          const byKey = WVK.bindings(ops, i + 5, n);
+          WVK.pipeline(ops[i], WVK.formats(shader, byKey));
+          if (WVK.mirrored(shader, byKey).length) {
+            WVK.mirrorPipeline(true);
+            WVK.mirrorPipeline(false);
+          }
+          i += 5 + 6 * n;
+        } else if (op === 3 || op === 4) {
+          WVK.packPipeline(ops[i + 6], op === 3, WVK.FORMATS[ops[i + 7]]);
+          i += 8;
+        } else if (op === 5) {
+          WVK.clearPipeline(WVK.FORMATS[ops[i + 1]]);
+          i += 6;
+        } else {
+          i += WVK.OP_WORDS[op];
+        }
+      }
     },
 
     // Kernels that move texels between tightly packed buffers in Vulkan's formats and the
@@ -209,10 +275,9 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 }`;
       }
       const module = WVK.device.createShaderModule({code, label: key});
-      const pipeline = WVK.device.createComputePipeline({
+      p = WVK.compile({perWord: upload ? 1 : Math.max(1, 4 / bytes)}, {
         label: key, layout: 'auto', compute: {module, entryPoint: 'main'},
       });
-      p = {pipeline, perWord: upload ? 1 : Math.max(1, 4 / bytes)};
       WVK.pipelines.set(key, p);
       return p;
     },
@@ -232,9 +297,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   textureStore(t, id.xy, ${isUint ? 'vec4u(c)' : 'c'});
 }`;
       const module = WVK.device.createShaderModule({code, label: key});
-      p = WVK.device.createComputePipeline({
-        label: key, layout: 'auto', compute: {module, entryPoint: 'main'},
-      });
+      p = WVK.compile({}, {label: key, layout: 'auto', compute: {module, entryPoint: 'main'}});
       WVK.pipelines.set(key, p);
       return p;
     },
@@ -279,12 +342,11 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
       return o.wvkMirror;
     },
 
-    // Copies an r32uint image into its mirror, size first, or back out of it.
-    syncMirror(encoder, o, buffer, toBuffer) {
+    mirrorPipeline(toBuffer) {
       const key = toBuffer ? 'mirror:in' : 'mirror:out';
-      let pipeline = WVK.pipelines.get(key);
-      if (!pipeline) {
-        const code = toBuffer ? `
+      let p = WVK.pipelines.get(key);
+      if (p) return p;
+      const code = toBuffer ? `
 @group(0) @binding(0) var t: texture_2d<u32>;
 @group(0) @binding(1) var<storage, read_write> b: array<u32>;
 @compute @workgroup_size(8, 8)
@@ -302,14 +364,17 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
   if (id.x >= d.x || id.y >= d.y) { return; }
   textureStore(t, id.xy, vec4u(b[2 + id.y * d.x + id.x], 0, 0, 1));
 }`;
-        const module = WVK.device.createShaderModule({code, label: key});
-        pipeline = WVK.device.createComputePipeline({
-          label: key, layout: 'auto', compute: {module, entryPoint: 'main'},
-        });
-        WVK.pipelines.set(key, pipeline);
-      }
+      const module = WVK.device.createShaderModule({code, label: key});
+      p = WVK.compile({}, {label: key, layout: 'auto', compute: {module, entryPoint: 'main'}});
+      WVK.pipelines.set(key, p);
+      return p;
+    },
+
+    // Copies an r32uint image into its mirror, size first, or back out of it.
+    syncMirror(encoder, o, buffer, toBuffer) {
+      const {pipeline} = WVK.mirrorPipeline(toBuffer);
       const [wd, ht] = WVK.size(o);
-      const pass = encoder.beginComputePass({label: key});
+      const pass = encoder.beginComputePass({label: toBuffer ? 'mirror:in' : 'mirror:out'});
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, WVK.device.createBindGroup({
         layout: pipeline.getBindGroupLayout(0),
@@ -469,8 +534,13 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
 
   // Replays one submission. Keep the op layout in sync with vulkan_webgpu.c.
   wvk_js_submit__deps: ['$WVK'],
-  wvk_js_submit: function(ptr, count) {
+  wvk_js_submit__async: true,
+  wvk_js_submit: async function(ptr, count) {
     const device = WVK.device;
+    const compileStart = performance.now();
+    WVK.prepare(HEAPU32.subarray(ptr >> 2, (ptr >> 2) + count));
+    await Promise.all(WVK.compiling.splice(0));
+    WVK.stats.compile += performance.now() - compileStart;
     const submitStart = performance.now();
     const ops = HEAPU32.subarray(ptr >> 2, (ptr >> 2) + count);
     const encoder = device.createCommandEncoder();
@@ -490,25 +560,16 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         }
       } else if (op === 1) { // dispatch: shader, gx, gy, gz, nbind, then nbind * [group, binding, kind, id, offset, size]
         const shaderId = ops[i++], gx = ops[i++], gy = ops[i++], gz = ops[i++], n = ops[i++];
-        const byKey = new Map();
-        for (let k = 0; k < n; k++, i += 6) {
-          byKey.set(`${ops[i]}:${ops[i + 1]}`, ops.slice(i, i + 6));
-        }
+        const byKey = WVK.bindings(ops, i, n);
+        i += 6 * n;
         const shader = WVK.shaders[shaderId];
-        const formats = [];
-        for (const d of shader.decls) {
-          if (!d.type.startsWith('texture_storage_2d')) continue;
-          const b = byKey.get(`${d.group}:${d.binding}`);
-          formats.push(b ? WVK.FORMATS[b[5]] : 'rgba16float');
-        }
+        const formats = WVK.formats(shader, byKey);
         const {pipeline, bindGroupLayouts} = WVK.pipeline(shaderId, formats);
         // Images the shader updates atomically come in as storage buffers (see glsl_fix.pl), which
         // mirror the image across the dispatch.
         const mirrors = new Map();
-        for (const d of shader.decls) {
-          const b = byKey.get(`${d.group}:${d.binding}`);
-          if (!b || b[2] !== 4 || !d.space.startsWith('storage')) continue;
-          const texture = WVK.objects[b[3]];
+        for (const d of WVK.mirrored(shader, byKey)) {
+          const texture = WVK.objects[byKey.get(`${d.group}:${d.binding}`)[3]];
           const buffer = WVK.mirror(texture);
           WVK.syncMirror(encoder, texture, buffer, true);
           mirrors.set(d, {texture, buffer});
@@ -574,7 +635,7 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         const tex = ops[i++], format = WVK.FORMATS[ops[i++]];
         const color = new Float32Array(ops.slice(i, i + 4).buffer.slice(0));
         i += 4;
-        const pipeline = WVK.clearPipeline(format);
+        const {pipeline} = WVK.clearPipeline(format);
         const uniform = WVK.smallUniform(new Float32Array(color));
         temporaries.push(uniform);
         const texture = WVK.objects[tex];

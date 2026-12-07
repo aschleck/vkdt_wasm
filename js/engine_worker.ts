@@ -51,7 +51,7 @@ function loadEngine(): Promise<{m: EngineModule, presenter: Presenter}> {
       throw new Error(err === 2 ? 'WebGPU is unavailable' : `engine failed to start (${err})`);
     }
     m.FS.mkdir('/img');
-    return {m, presenter: new Presenter(m.wvk.device)};
+    return {m, presenter: await Presenter.create(m.wvk.device)};
   })());
 }
 
